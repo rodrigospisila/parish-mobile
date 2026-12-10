@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { TITHE_HIDDEN } from '../src/config/storeRules';
 import {
   View,
   Text,
@@ -426,8 +427,9 @@ export default function SecurityScreen() {
               <View style={[styles.notice, styles.noticeWarning]}>
                 <Ionicons name="alert-circle-outline" size={18} color={colors.warning} />
                 <Text style={styles.noticeText}>
-                  Recomendado para quem administra finanças. Ative para proteger o acesso ao dízimo e
-                  às ofertas da comunidade.
+                  {TITHE_HIDDEN
+                    ? 'Recomendado para quem administra a comunidade. Ative para proteger o acesso à sua conta.'
+                    : 'Recomendado para quem administra finanças. Ative para proteger o acesso ao dízimo e às ofertas da comunidade.'}
                 </Text>
               </View>
             )}

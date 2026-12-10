@@ -14,7 +14,7 @@
       "backgroundColor": "#0B1C2C"
     },
     "ios": {
-      "supportsTablet": true,
+      "supportsTablet": false,
       "bundleIdentifier": "com.parish.mobile",
       "config": {
         "usesNonExemptEncryption": false

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { TITHE_HIDDEN } from '../src/config/storeRules';
 import {
   View,
   Text,
@@ -15,7 +16,7 @@ import {
   Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Stack, useRouter } from 'expo-router';
+import { Redirect, Stack, useRouter } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { FontAwesome5 } from '@expo/vector-icons';
 import { useColors } from '../src/context/ThemeContext';
@@ -117,7 +118,13 @@ const lastContributionText = (member: AgentMember) =>
  * (envelope, dinheiro, maquininha, Pix visto no extrato, transferência, cheque)
  * em nome de um fiel. Entra confirmada; dá para desfazer em até 24 h.
  */
-export default function TitheAgentScreen() {
+/** No iOS o dízimo fica escondido (src/config/storeRules.ts): a rota volta para o Início */
+export default function TitheAgentRoute() {
+  if (TITHE_HIDDEN) return <Redirect href="/(tabs)" />;
+  return <TitheAgentScreen />;
+}
+
+function TitheAgentScreen() {
   const router = useRouter();
   const colors = useColors();
   const styles = createStyles(colors);

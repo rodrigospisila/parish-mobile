@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { TITHE_HIDDEN } from '../src/config/storeRules';
 import {
   View,
   Text,
@@ -21,7 +22,7 @@ import {
   LayoutChangeEvent,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import { Redirect, Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { useTrackScreen } from '../src/services/analytics';
 import { useFocusEffect } from '@react-navigation/native';
 import { FontAwesome5 } from '@expo/vector-icons';
@@ -173,7 +174,13 @@ const campaignPresets = (campaign: TitheCampaign | null) =>
  * QR fixo do dizimista e extrato anual. Com Asaas, o fiel também pode pagar com
  * cartão (página segura do provedor) ou boleto — confirmação automática nos três.
  */
-export default function TitheScreen() {
+/** No iOS o dízimo fica escondido (src/config/storeRules.ts): a rota volta para o Início */
+export default function TitheRoute() {
+  if (TITHE_HIDDEN) return <Redirect href="/(tabs)" />;
+  return <TitheScreen />;
+}
+
+function TitheScreen() {
   useTrackScreen('screen_tithe');
   const router = useRouter();
   // Deep link do push "balancete publicado" (finance-statement): ?statementId=… abre a sheet assim que a lista chegar

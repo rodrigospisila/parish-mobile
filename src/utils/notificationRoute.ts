@@ -1,4 +1,5 @@
 import type { Href } from 'expo-router';
+import { TITHE_HIDDEN } from '../config/storeRules';
 
 /**
  * Para onde leva o toque numa notificação (push do backend ou lembrete local).
@@ -92,6 +93,8 @@ export function resolveNotificationRoute(data: Data, context: NotificationRouteC
   if (type === 'test') return null;
 
   // ---- Dízimo e finanças ----
+  // No iOS o dízimo fica escondido (src/config/storeRules.ts): o toque abre a lista
+  if (TITHE_HIDDEN && (kind === 'finance-statement' || kind.startsWith('tithe'))) return '/notifications' as Href;
   if (kind === 'finance-statement') {
     // Balancete publicado: a tela do dízimo abre a seção Transparência e, com statementId, já mostra a sheet dele
     const statementId = str(data.statementId);

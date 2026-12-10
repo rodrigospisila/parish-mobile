@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { TITHE_HIDDEN } from '../src/config/storeRules';
 import {
   View,
   Text,
@@ -29,7 +30,9 @@ const CONSENT_COPY: Record<ConsentType, { title: string; description: string }> 
   COMMUNICATIONS: {
     title: 'Comunicações não essenciais',
     description:
-      'Notícias, liturgia do dia e lembretes de eventos. Avisos de escala e do dízimo que você pediu continuam chegando.',
+      TITHE_HIDDEN
+        ? 'Notícias, liturgia do dia e lembretes de eventos. Avisos de escala que você pediu continuam chegando.'
+        : 'Notícias, liturgia do dia e lembretes de eventos. Avisos de escala e do dízimo que você pediu continuam chegando.',
   },
   IMAGE_USE: {
     title: 'Uso de imagem',
@@ -234,7 +237,9 @@ export default function PrivacyScreen() {
                 <View style={styles.consentText}>
                   <Text style={styles.actionText}>{exporting ? 'Gerando arquivo...' : 'Baixar meus dados'}</Text>
                   <Text style={styles.consentDescription}>
-                    Conta, cadastro, consentimentos, catequese, dízimo e notificações recebidas.
+                    {TITHE_HIDDEN
+                      ? 'Conta, cadastro, consentimentos, catequese e notificações recebidas.'
+                      : 'Conta, cadastro, consentimentos, catequese, dízimo e notificações recebidas.'}
                   </Text>
                 </View>
               </TouchableOpacity>

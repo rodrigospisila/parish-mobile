@@ -1,4 +1,5 @@
 import React from 'react';
+import { TITHE_HIDDEN } from '../../src/config/storeRules';
 import {
   View,
   Text,
@@ -56,7 +57,8 @@ export default function ProfileScreen() {
 
   // Atalhos de recurso fora do plano da comunidade somem (a tela em si mostra o estado calmo)
   const { isLockedFor } = useEntitlements();
-  const titheLocked = isLockedFor('tithe', user?.communityId);
+  // No iOS o dízimo fica escondido (src/config/storeRules.ts)
+  const titheLocked = TITHE_HIDDEN || isLockedFor('tithe', user?.communityId);
   const availabilityLocked = isLockedFor('schedules', user?.communityId);
   const catechesisLocked = isLockedFor('catechesis', user?.communityId) && catechesisClassCount === 0;
   // Grátis: a equipe avisa que um horário fixo (missa, confissão) não vai acontecer

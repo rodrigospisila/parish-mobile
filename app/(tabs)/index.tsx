@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { TITHE_HIDDEN } from '../../src/config/storeRules';
 import {
   View,
   Text,
@@ -307,7 +308,8 @@ export default function HomeScreen() {
   // Dízimo é de nível PARÓQUIA (libera se qualquer comunidade da paróquia tem
   // plano): isLockedFor nunca o esconde antes da hora — quem decide é o 403 da
   // própria tela do dízimo (estado calmo lá)
-  const titheLocked = isLockedFor('tithe', activeCommunityId);
+  // No iOS o dízimo fica escondido (src/config/storeRules.ts)
+  const titheLocked = TITHE_HIDDEN || isLockedFor('tithe', activeCommunityId);
   const prayerLocked = isLockedFor('prayer-requests', activeCommunityId);
   const catechesisLocked = isLockedFor('catechesis', activeCommunityId);
   const dashboardLocked = isLockedFor('dashboard', activeCommunityId);

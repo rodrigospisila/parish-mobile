@@ -1,4 +1,5 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
+import { TITHE_HIDDEN } from '../../src/config/storeRules';
 import {
   ActivityIndicator,
   Alert,
@@ -391,7 +392,7 @@ export default function CoordinationScreen() {
         )}
 
         {/* Modo agente do Dízimo (papéis financeiros) */}
-        {isFinancial && !isLockedFor('tithe', user?.communityId) && (
+        {isFinancial && !TITHE_HIDDEN && !isLockedFor('tithe', user?.communityId) && (
           <TouchableOpacity style={styles.agentCard} activeOpacity={0.85} onPress={() => router.push('/tithe-agent' as never)}>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={styles.agentTitle}>🧾 Modo agente — registrar contribuição presencial</Text>
