@@ -28,7 +28,7 @@ interface Props {
   onToggleApprox: () => void;
 }
 
-/** Chips de filtro sobre o mapa (tipo · dia · localização aproximada). */
+/** Chips de filtro sobre o mapa (dia · tipo · localização aproximada). */
 export default function MapFilters({ colors, types, day, approx, onToggleType, onDay, onToggleApprox }: Props) {
   const styles = useMemo(() => createStyles(colors), [colors]);
 
@@ -38,9 +38,11 @@ export default function MapFilters({ colors, types, day, approx, onToggleType, o
       style={[styles.chip, active && styles.chipActive]}
       onPress={onPress}
       activeOpacity={0.85}
+      hitSlop={{ top: 4, bottom: 4 }}
+      accessibilityRole="button"
       accessibilityState={{ selected: active }}
     >
-      {icon && <FontAwesome5 name={icon as never} size={11} color={active ? '#fff' : colors.textSecondary} />}
+      {icon && <FontAwesome5 name={icon as never} size={12} color={active ? colors.onPrimary : colors.textSecondary} />}
       <Text style={[styles.chipText, active && styles.chipTextActive]}>{label}</Text>
     </TouchableOpacity>
   );
@@ -53,9 +55,10 @@ export default function MapFilters({ colors, types, day, approx, onToggleType, o
       contentContainerStyle={styles.row}
       keyboardShouldPersistTaps="handled"
     >
-      {TYPE_OPTIONS.map((t) => chip(t.key, t.label, types.includes(t.key), () => onToggleType(t.key)))}
-      <View style={styles.divider} />
+      {/* Dia primeiro: "tem missa hoje? e domingo?" é a pergunta mais comum e não pode ficar fora da tela */}
       {DAY_OPTIONS.map((d) => chip(d.key, d.label, day === d.key, () => onDay(d.key)))}
+      <View style={styles.divider} />
+      {TYPE_OPTIONS.map((t) => chip(t.key, t.label, types.includes(t.key), () => onToggleType(t.key)))}
       <View style={styles.divider} />
       {chip('approx', 'Mostrar localização aproximada', approx, onToggleApprox, 'map-marker-alt')}
     </ScrollView>
@@ -70,12 +73,14 @@ function createStyles(colors: ThemeColors) {
       flexDirection: 'row',
       alignItems: 'center',
       gap: 6,
+      // 40 pt visíveis + hitSlop vertical = alvo de 48 pt
+      minHeight: 40,
       paddingHorizontal: 12,
       paddingVertical: 7,
       borderRadius: 18,
       backgroundColor: colors.surface,
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       shadowColor: '#000',
       shadowOffset: { width: 0, height: 1 },
       shadowOpacity: 0.12,
@@ -83,8 +88,8 @@ function createStyles(colors: ThemeColors) {
       elevation: 2,
     },
     chipActive: { backgroundColor: colors.primary, borderColor: colors.primary },
-    chipText: { fontSize: 12.5, fontWeight: '700', color: colors.textSecondary },
-    chipTextActive: { color: '#fff' },
+    chipText: { fontSize: 14, fontWeight: '700', color: colors.textSecondary },
+    chipTextActive: { color: colors.onPrimary },
     divider: { width: 1, height: 20, backgroundColor: colors.border, marginHorizontal: 2 },
   });
 }

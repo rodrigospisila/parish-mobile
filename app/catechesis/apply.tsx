@@ -9,6 +9,7 @@ import {
   TextInput,
   Alert,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -16,9 +17,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
-import { FontAwesome5, Ionicons } from '@expo/vector-icons';
-import * as ImagePicker from 'expo-image-picker';
-import * as DocumentPicker from 'expo-document-picker';
+import { FontAwesome5 } from '@expo/vector-icons';
 import { useColors } from '../../src/context/ThemeContext';
 import { usePlanLock } from '../../src/context/EntitlementsContext';
 import { PlanLockedScreen } from '../../src/components/PlanLockedState';
@@ -27,14 +26,20 @@ import {
   CatechesisDocRequirement,
   CatechesisOpenClass,
   MyDependent,
+  UploadAsset,
+  UploadSource,
   applyCatechesis,
   getCatechesisOpenClasses,
   getClassDocRequirements,
   getMyDependents,
   getMyFamilyCatechesis,
+  pickUploadAsset,
   submitCatechesisDeclaration,
   submitCatechesisDocument,
 } from '../../src/services/catechesisService';
+import { CATECHESIS_CONSENT_TEXT } from '../../src/constants/catechesisConsent';
+import { AUTH_WEB_URL } from '../../src/components/auth/authPalette';
+import { Button, Checkbox, Chip, ChoiceSheet, ErrorState, IconButton, RadioOption } from '../../src/components/ui';
 
 const WEEKDAYS = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
 
@@ -60,8 +65,26 @@ type Who = { kind: 'self' } | { kind: 'dependent'; id: string; name: string } | 
 
 /** Documento resolvido AINDA NA INSCRIÇÃO: arquivo anexado ou declaração. */
 type DocDraft =
-  | { type: 'file'; asset: { uri: string; mimeType?: string | null; fileName?: string | null } }
+  | { type: 'file'; asset: UploadAsset }
   | { type: 'declaration'; declaration: 'NOT_HAVE' | 'OTHER_DENOMINATION'; denomination?: string };
+
+const NAME_PARTICLES = new Set(['de', 'da', 'do', 'das', 'dos', 'e']);
+
+/** Palavras do nome sem acento, caixa e partículas ("João Pedro da Silva" → joao, pedro, silva). */
+const nameTokens = (value: string) =>
+  value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((token) => token && !NAME_PARTICLES.has(token));
+
+/** Mesmo primeiro e último nome: provável cadastro repetido do mesmo filho. */
+const looksLikeSamePerson = (a: string, b: string) => {
+  const ta = nameTokens(a);
+  const tb = nameTokens(b);
+  return ta.length > 0 && tb.length > 0 && ta[0] === tb[0] && ta[ta.length - 1] === tb[tb.length - 1];
+};
 
 /** Inscrição online na catequese (responsável ou o próprio adulto). */
 export default function CatechesisApplyScreen() {
@@ -102,8 +125,11 @@ export default function CatechesisApplyScreen() {
   // Defaults dos filtros só na primeira carga por comunidade — reexecuções do
   // load (refoco) não podem descartar a escolha do usuário
   const defaultsAppliedFor = useRef<string | null>(null);
-  // Padrão: cadastrar um filho novo — o caso mais comum da inscrição
-  const [who, setWho] = useState<Who>({ kind: 'new' });
+  // Com filho já cadastrado, começa SEM escolha (reinscrever não pode virar
+  // ficha nova por engano); sem dependentes, começa em "cadastrar filho(a)"
+  const [who, setWho] = useState<Who | null>(null);
+  // Arquivo do documento: escolher a origem (câmera, galeria ou PDF)
+  const [attachFor, setAttachFor] = useState<string | null>(null);
 
   // Turma selecionada que sai da lista visível (filtro mudou) é desmarcada —
   // sem isso o envio ia para uma turma que o usuário nem está vendo
@@ -151,6 +177,8 @@ export default function CatechesisApplyScreen() {
   const [consent, setConsent] = useState(false);
   /** Uso de imagem: exige resposta explícita (null = ainda não escolheu) */
   const [imageConsent, setImageConsent] = useState<boolean | null>(null);
+  /** Leitura dos documentos por IA: só aparece se a paróquia ligou; começa desmarcada */
+  const [aiDocConsent, setAiDocConsent] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const load = useCallback(async () => {
@@ -166,7 +194,8 @@ export default function CatechesisApplyScreen() {
       const effective = familyItems.filter((item) =>
         ['ACTIVE', 'PENDING_APPROVAL', 'WAITLISTED'].includes(item.status),
       );
-      setEnrolledMemberIds(new Set(effective.map((item) => item.member.id)));
+      const enrolledIds = new Set(effective.map((item) => item.member.id));
+      setEnrolledMemberIds(enrolledIds);
       setSelfEnrolled(effective.some((item) => item.member.isSelf));
       setClasses(openClasses);
       // Seleção re-resolvida contra a lista nova (turma pode ter saído)
@@ -180,10 +209,13 @@ export default function CatechesisApplyScreen() {
         defaultsAppliedFor.current = activeCommunityId ?? '';
       }
       setDependents(myDependents);
-      if (presetMemberId) {
-        const preset = myDependents.find((dependent) => dependent.id === presetMemberId);
-        if (preset) setWho({ kind: 'dependent', id: preset.id, name: preset.fullName });
-      }
+      // Escolha já feita sobrevive ao recarregar (refoco)
+      setWho((prev) => {
+        if (prev) return prev;
+        const preset = presetMemberId ? myDependents.find((dependent) => dependent.id === presetMemberId) : undefined;
+        if (preset) return { kind: 'dependent', id: preset.id, name: preset.fullName };
+        return myDependents.some((dependent) => !enrolledIds.has(dependent.id)) ? null : { kind: 'new' };
+      });
       trackPlan(null);
     } catch (error: any) {
       if (trackPlan(error)) return;
@@ -203,42 +235,11 @@ export default function CatechesisApplyScreen() {
   );
 
   // ---- documentos resolvidos na própria inscrição ----
-  const attachFileFor = (kind: string) => {
-    const pickImage = async (useCamera: boolean) => {
-      const permission = useCamera
-        ? await ImagePicker.requestCameraPermissionsAsync()
-        : await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        Alert.alert('Permissão', 'Autorize o acesso para anexar a foto do documento.');
-        return;
-      }
-      const result = useCamera
-        ? await ImagePicker.launchCameraAsync({ quality: 0.7 })
-        : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.7 });
-      if (result.canceled || !result.assets?.length) return;
-      setDocsDraft((prev) => ({ ...prev, [kind]: { type: 'file', asset: result.assets[0] } }));
-    };
-    const pickPdf = async () => {
-      const result = await DocumentPicker.getDocumentAsync({
-        type: ['application/pdf', 'image/*'],
-        copyToCacheDirectory: true,
-      });
-      if (result.canceled || !result.assets?.length) return;
-      const asset = result.assets[0];
-      setDocsDraft((prev) => ({
-        ...prev,
-        [kind]: {
-          type: 'file',
-          asset: { uri: asset.uri, mimeType: asset.mimeType ?? 'application/pdf', fileName: asset.name ?? 'documento.pdf' },
-        },
-      }));
-    };
-    Alert.alert(`Anexar ${kind}`, 'Fotografe, escolha da galeria ou anexe um PDF.', [
-      { text: 'Cancelar', style: 'cancel' },
-      { text: '📷 Tirar foto', onPress: () => void pickImage(true) },
-      { text: '🖼 Galeria', onPress: () => void pickImage(false) },
-      { text: '📄 Arquivo/PDF', onPress: () => void pickPdf() },
-    ]);
+  // Tamanho e formato conferidos antes (pickUploadAsset); o envio é depois da inscrição
+  const attachFile = async (kind: string, source: UploadSource) => {
+    const asset = await pickUploadAsset(source, 'documento');
+    if (!asset) return;
+    setDocsDraft((prev) => ({ ...prev, [kind]: { type: 'file', asset } }));
   };
 
   const handleConfirmDenomination = () => {
@@ -255,56 +256,65 @@ export default function CatechesisApplyScreen() {
 
   /** Rótulo curto do que foi escolhido para o requisito. */
   const draftLabel = (draft: DocDraft): string => {
-    if (draft.type === 'file') return `📎 ${draft.asset.fileName ?? 'foto anexada'}`;
+    if (draft.type === 'file') return `Anexado: ${draft.asset.fileName ?? 'foto do documento'}`;
     return draft.declaration === 'NOT_HAVE' ? 'Declarado: não tem' : `Outra denominação: ${draft.denomination}`;
   };
 
-  const doSubmit = async () => {
+  const doSubmit = async (target: Who) => {
     if (!selectedClass) return;
     setSubmitting(true);
     try {
       const result = await applyCatechesis({
         classId: selectedClass.classId,
-        forMemberId: who.kind === 'dependent' ? who.id : undefined,
+        forMemberId: target.kind === 'dependent' ? target.id : undefined,
         newChild:
-          who.kind === 'new'
+          target.kind === 'new'
             ? { fullName: childName.trim(), birthDate: birthToIso(childBirth) || undefined }
             : undefined,
         consentGiven: true,
         imageConsent: imageConsent === true,
+        ...(selectedClass.aiDocCheckAvailable === true ? { aiDocCheckConsent: aiDocConsent } : {}),
       });
+      // Fila de espera: o servidor só recebe documentos quando a vaga for
+      // confirmada — nem tenta enviar (seria recusa certa)
+      const waitlisted = result?.status === 'WAITLISTED';
 
       // Envia os documentos resolvidos na inscrição (um a um; falha não
       // derruba a inscrição — dá para reenviar pelo card depois)
       const failures: string[] = [];
       let sent = 0;
-      for (const [kind, draft] of Object.entries(docsDraft)) {
-        try {
-          if (draft.type === 'file') {
-            await submitCatechesisDocument(result.id, kind, draft.asset);
-          } else {
-            await submitCatechesisDeclaration(result.id, kind, draft.declaration, draft.denomination);
+      if (!waitlisted) {
+        for (const [kind, draft] of Object.entries(docsDraft)) {
+          try {
+            if (draft.type === 'file') {
+              await submitCatechesisDocument(result.id, kind, draft.asset);
+            } else {
+              await submitCatechesisDeclaration(result.id, kind, draft.declaration, draft.denomination);
+            }
+            sent += 1;
+          } catch {
+            failures.push(kind);
           }
-          sent += 1;
-        } catch {
-          failures.push(kind);
         }
       }
 
       const docsLine = sent > 0 ? ` ${sent} documento(s)/declaração(ões) enviados junto.` : '';
       const failLine = failures.length
-        ? ` Atenção: ${failures.join(', ')} não foi enviado — reenvie pelo cartão da matrícula.`
+        ? ` Atenção: ${failures.join(', ')} ${failures.length === 1 ? 'não foi enviado' : 'não foram enviados'} — reenvie pelo cartão da matrícula, na tela Catequese.`
         : '';
-      if (result?.status === 'WAITLISTED') {
+      // Inscrição pela conta de quem precisa de responsável: o aceite e a
+      // resposta de imagem dados aqui não valem (o servidor descarta)
+      const consentLine = result?.consentPendingGuardian ? `\n\n${CATECHESIS_CONSENT_TEXT.appliedPendingGuardian}` : '';
+      if (waitlisted) {
         Alert.alert(
-          'Na fila de espera ✓',
-          `A turma está cheia, mas o pedido entrou na fila de espera. A coordenação pode abrir uma vaga — você recebe o aviso por aqui.${docsLine}${failLine}`,
+          'Na fila de espera',
+          `O pedido entrou na fila de espera da turma. A coordenação pode abrir uma vaga — você recebe o aviso por aqui. Os documentos da turma serão pedidos quando a vaga for confirmada.${consentLine}`,
           [{ text: 'OK', onPress: () => router.back() }],
         );
       } else {
         Alert.alert(
-          'Inscrição enviada ✓',
-          `A coordenação da catequese vai confirmar a matrícula — você recebe o aviso por aqui.${docsLine}${failLine}`,
+          'Inscrição enviada',
+          `A coordenação da catequese vai confirmar a matrícula — você recebe o aviso por aqui.${docsLine}${failLine}${consentLine}`,
           [{ text: 'OK', onPress: () => router.back() }],
         );
       }
@@ -315,9 +325,36 @@ export default function CatechesisApplyScreen() {
     }
   };
 
+  /** Turma escolhida aceita só pela fila de espera (documentos ficam para quando a vaga abrir) */
+  const isWaitlistClass = selectedClass?.acceptingMode === 'WAITLIST';
+  const availableDependents = dependents.filter((dependent) => !enrolledMemberIds.has(dependent.id));
+
+  /** Documentos obrigatórios sem anexo/declaração: avisa, mas não trava. */
+  const confirmDocsAndSubmit = (target: Who) => {
+    // A família pode não estar com o papel em mãos agora
+    const missingRequired = isWaitlistClass ? [] : (docReqs ?? []).filter((req) => req.required && !docsDraft[req.kind]);
+    if (missingRequired.length) {
+      Alert.alert(
+        'Documento obrigatório pendente',
+        `Falta anexar: ${missingRequired.map((req) => req.kind).join(', ')}. Você pode enviar agora ou depois, pelo cartão da matrícula.`,
+        [
+          { text: 'Voltar e anexar', style: 'cancel' },
+          { text: 'Enviar mesmo assim', onPress: () => void doSubmit(target) },
+        ],
+        { cancelable: true },
+      );
+      return;
+    }
+    void doSubmit(target);
+  };
+
   const handleSubmit = () => {
     if (!selectedClass) {
       Alert.alert('Escolha a turma', 'Toque numa turma para selecionar.');
+      return;
+    }
+    if (!who) {
+      Alert.alert('Quem vai participar', 'Escolha quem vai participar da catequese: um filho já cadastrado, você ou um filho novo.');
       return;
     }
     if (who.kind === 'new') {
@@ -347,21 +384,31 @@ export default function CatechesisApplyScreen() {
       );
       return;
     }
-    // Documentos obrigatórios sem anexo/declaração: avisa, mas não trava a
-    // inscrição — a família pode não estar com o papel em mãos agora
-    const missingRequired = (docReqs ?? []).filter((req) => req.required && !docsDraft[req.kind]);
-    if (missingRequired.length) {
-      Alert.alert(
-        'Documento obrigatório pendente',
-        `Falta anexar: ${missingRequired.map((req) => req.kind).join(', ')}. Você pode enviar agora ou depois, pelo cartão da matrícula.`,
-        [
-          { text: 'Voltar e anexar', style: 'cancel' },
-          { text: 'Enviar mesmo assim', onPress: () => void doSubmit() },
-        ],
-      );
-      return;
+    // Nome novo parecido com um filho já cadastrado: pergunta antes de criar
+    // outra ficha (o histórico ficaria na antiga)
+    if (who.kind === 'new') {
+      const twin = availableDependents.find((dependent) => looksLikeSamePerson(dependent.fullName, childName));
+      if (twin) {
+        Alert.alert(
+          'Já está cadastrado?',
+          `É ${twin.fullName}, que já está no cadastro da sua família? Usar o cadastro existente mantém o histórico (batismo, presença e documentos).`,
+          [
+            { text: 'Não, é outra pessoa', onPress: () => confirmDocsAndSubmit({ kind: 'new' }) },
+            {
+              text: 'Sim, usar o cadastro',
+              onPress: () => {
+                const existing: Who = { kind: 'dependent', id: twin.id, name: twin.fullName };
+                setWho(existing);
+                confirmDocsAndSubmit(existing);
+              },
+            },
+          ],
+          { cancelable: true },
+        );
+        return;
+      }
     }
-    void doSubmit();
+    confirmDocsAndSubmit(who);
   };
 
   if (planLocked) {
@@ -391,13 +438,7 @@ export default function CatechesisApplyScreen() {
         {isLoading ? (
           <ActivityIndicator size="large" color={colors.primary} style={{ marginTop: 40 }} />
         ) : loadError ? (
-          <View style={styles.empty}>
-            <FontAwesome5 name="exclamation-circle" size={26} color={colors.textTertiary} />
-            <Text style={styles.emptyText}>{loadError}</Text>
-            <TouchableOpacity style={styles.primaryBtn} onPress={() => void load()}>
-              <Text style={styles.primaryBtnText}>Tentar de novo</Text>
-            </TouchableOpacity>
-          </View>
+          <ErrorState title="Não foi possível carregar as turmas" message={loadError} onRetry={() => void load()} compact />
         ) : classes.length === 0 ? (
           <View style={styles.empty}>
             <FontAwesome5 name="book-open" size={26} color={colors.textTertiary} />
@@ -421,39 +462,29 @@ export default function CatechesisApplyScreen() {
                 <>
                   {years.length > 1 && (
                     <View style={styles.filterRow}>
-                      <TouchableOpacity
-                        style={[styles.filterChip, yearFilter === null && styles.filterChipOn]}
-                        onPress={() => setYearFilter(null)}
-                      >
-                        <Text style={[styles.filterChipText, yearFilter === null && styles.filterChipTextOn]}>Todos os anos</Text>
-                      </TouchableOpacity>
+                      <Chip label="Todos os anos" selected={yearFilter === null} onPress={() => setYearFilter(null)} />
                       {years.map((year) => (
-                        <TouchableOpacity
+                        <Chip
                           key={year}
-                          style={[styles.filterChip, yearFilter === year && styles.filterChipOn]}
+                          label={String(year)}
+                          accessibilityLabel={`Ano ${year}`}
+                          selected={yearFilter === year}
                           onPress={() => setYearFilter(year)}
-                        >
-                          <Text style={[styles.filterChipText, yearFilter === year && styles.filterChipTextOn]}>{year}</Text>
-                        </TouchableOpacity>
+                        />
                       ))}
                     </View>
                   )}
                   {stages.length > 1 && (
                     <View style={styles.filterRow}>
-                      <TouchableOpacity
-                        style={[styles.filterChip, stageFilter === null && styles.filterChipOn]}
-                        onPress={() => setStageFilter(null)}
-                      >
-                        <Text style={[styles.filterChipText, stageFilter === null && styles.filterChipTextOn]}>Todas as etapas</Text>
-                      </TouchableOpacity>
+                      <Chip label="Todas as etapas" selected={stageFilter === null} onPress={() => setStageFilter(null)} />
                       {stages.map((stageName) => (
-                        <TouchableOpacity
+                        <Chip
                           key={stageName}
-                          style={[styles.filterChip, stageFilter === stageName && styles.filterChipOn]}
+                          label={stageName}
+                          accessibilityLabel={`Etapa: ${stageName}`}
+                          selected={stageFilter === stageName}
                           onPress={() => setStageFilter(stageName)}
-                        >
-                          <Text style={[styles.filterChipText, stageFilter === stageName && styles.filterChipTextOn]}>{stageName}</Text>
-                        </TouchableOpacity>
+                        />
                       ))}
                     </View>
                   )}
@@ -461,7 +492,8 @@ export default function CatechesisApplyScreen() {
                     <Text style={styles.emptyText}>Nenhuma turma neste ano/etapa — ajuste os filtros acima.</Text>
                   )}
                   {visible.map((klass) => {
-                    const full = klass.openSpots !== null && klass.openSpots <= 0;
+                    // Cheia pelas vagas ocupadas: com fila, openSpots vem 0 mesmo havendo vaga (a vaga é da fila)
+                    const full = klass.capacity !== null && klass.occupied >= klass.capacity;
                     // Fallback CONSERVADOR: sem o campo (backend antigo), turma
                     // cheia volta ao comportamento antigo (desabilitada) — não
                     // prometer fila que o servidor vai recusar
@@ -475,6 +507,8 @@ export default function CatechesisApplyScreen() {
                         disabled={blocked}
                         activeOpacity={0.85}
                         onPress={() => setSelectedClass(klass)}
+                        accessibilityRole="radio"
+                        accessibilityState={{ checked: selected, disabled: blocked }}
                       >
                         <View style={{ flex: 1 }}>
                           <Text style={styles.className} numberOfLines={1}>
@@ -492,9 +526,10 @@ export default function CatechesisApplyScreen() {
                             <Text style={[styles.classSpots, { color: colors.error }]}>
                               Turma cheia — não aceita mais inscrições neste ano
                             </Text>
-                          ) : mode === 'WAITLIST' && full ? (
+                          ) : mode === 'WAITLIST' ? (
+                            // Fila também quando há vaga mas já tem gente esperando (a vaga é da fila)
                             <Text style={[styles.classSpots, { color: colors.warning }]}>
-                              Turma cheia — fila de espera
+                              {full ? 'Turma cheia — fila de espera' : 'Inscrição pela fila de espera'}
                               {klass.waitlistCount ? ` (${klass.waitlistCount} na fila)` : ''}
                             </Text>
                           ) : (
@@ -514,37 +549,42 @@ export default function CatechesisApplyScreen() {
             })()}
 
             <Text style={styles.stepLabel}>2 · Quem vai participar</Text>
-            <TouchableOpacity
-              style={[styles.whoRow, who.kind === 'new' && styles.whoSelected]}
-              onPress={() => setWho({ kind: 'new' })}
-            >
-              <Text style={styles.whoText}>＋ Cadastrar filho(a)</Text>
-            </TouchableOpacity>
-            {dependents
-              // Quem já está inscrito (ativa/aguardando/fila) não reaparece —
-              // trocar de turma é com a coordenação
-              .filter((dependent) => !enrolledMemberIds.has(dependent.id))
-              .map((dependent) => (
-                <TouchableOpacity
-                  key={dependent.id}
-                  style={[
-                    styles.whoRow,
-                    who.kind === 'dependent' && who.id === dependent.id && styles.whoSelected,
-                  ]}
-                  onPress={() => setWho({ kind: 'dependent', id: dependent.id, name: dependent.fullName })}
-                >
-                  <Text style={styles.whoText}>{dependent.fullName}</Text>
-                </TouchableOpacity>
-              ))}
+            {/* Filhos já cadastrados primeiro: reinscrever usa a mesma ficha.
+                Quem já está inscrito (ativa/aguardando/fila) não reaparece —
+                trocar de turma é com a coordenação */}
+            {availableDependents.map((dependent) => (
+              <TouchableOpacity
+                key={dependent.id}
+                style={[styles.whoRow, who?.kind === 'dependent' && who.id === dependent.id && styles.whoSelected]}
+                onPress={() => setWho({ kind: 'dependent', id: dependent.id, name: dependent.fullName })}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: who?.kind === 'dependent' && who.id === dependent.id }}
+              >
+                <Text style={styles.whoText}>{dependent.fullName}</Text>
+              </TouchableOpacity>
+            ))}
             {!selfEnrolled && (
               <TouchableOpacity
-                style={[styles.whoRow, who.kind === 'self' && styles.whoSelected]}
+                style={[styles.whoRow, who?.kind === 'self' && styles.whoSelected]}
                 onPress={() => setWho({ kind: 'self' })}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: who?.kind === 'self' }}
               >
                 <Text style={styles.whoText}>Eu mesmo(a)</Text>
               </TouchableOpacity>
             )}
-            {who.kind === 'new' && (
+            <TouchableOpacity
+              style={[styles.whoRow, styles.whoRowIcon, who?.kind === 'new' && styles.whoSelected]}
+              onPress={() => setWho({ kind: 'new' })}
+              accessibilityRole="radio"
+              accessibilityState={{ checked: who?.kind === 'new' }}
+            >
+              <FontAwesome5 name="user-plus" size={13} color={colors.primary} />
+              <Text style={styles.whoText}>
+                {availableDependents.length > 0 ? 'Cadastrar outro(a) filho(a)' : 'Cadastrar filho(a)'}
+              </Text>
+            </TouchableOpacity>
+            {who?.kind === 'new' && (
               <View style={styles.newChildBox}>
                 <Text style={styles.fieldLabel}>Nome completo *</Text>
                 <TextInput
@@ -553,6 +593,7 @@ export default function CatechesisApplyScreen() {
                   onChangeText={setChildName}
                   placeholder="Nome do catequizando"
                   placeholderTextColor={colors.textTertiary}
+                  accessibilityLabel="Nome completo do catequizando"
                 />
                 <Text style={styles.fieldLabel}>Nascimento (opcional)</Text>
                 <TextInput
@@ -563,6 +604,7 @@ export default function CatechesisApplyScreen() {
                   placeholderTextColor={colors.textTertiary}
                   keyboardType="number-pad"
                   maxLength={10}
+                  accessibilityLabel="Data de nascimento, opcional, no formato dia, mês e ano"
                 />
               </View>
             )}
@@ -570,7 +612,12 @@ export default function CatechesisApplyScreen() {
             {selectedClass && (
               <>
                 <Text style={styles.stepLabel}>3 · Documentos da turma</Text>
-                {docReqs === null ? (
+                {isWaitlistClass ? (
+                  <Text style={styles.footNote}>
+                    Inscrição pela fila de espera: os documentos da turma serão pedidos quando a vaga for
+                    confirmada. Não precisa anexar nada agora.
+                  </Text>
+                ) : docReqs === null ? (
                   <Text style={styles.footNote}>Carregando o que a turma pede…</Text>
                 ) : docReqs.length === 0 ? (
                   <Text style={styles.footNote}>
@@ -591,8 +638,11 @@ export default function CatechesisApplyScreen() {
                               <Text style={styles.docChosenText} numberOfLines={1}>
                                 {draftLabel(draft)}
                               </Text>
-                              <TouchableOpacity accessibilityRole="button" accessibilityLabel="Remover documento escolhido"
-                                hitSlop={8}
+                              <IconButton
+                                icon="times"
+                                label={`Remover o que foi escolhido para ${req.kind}`}
+                                color={colors.textSecondary}
+                                iconSize={16}
                                 onPress={() =>
                                   setDocsDraft((prev) => {
                                     const next = { ...prev };
@@ -600,14 +650,18 @@ export default function CatechesisApplyScreen() {
                                     return next;
                                   })
                                 }
-                              >
-                                <Text style={styles.docRemove}>✕</Text>
-                              </TouchableOpacity>
+                              />
                             </View>
                           ) : (
                             <View style={styles.docBtnRow}>
-                              <TouchableOpacity style={styles.docBtn} onPress={() => attachFileFor(req.kind)}>
-                                <Text style={styles.docBtnText}>📎 Anexar</Text>
+                              <TouchableOpacity
+                                style={styles.docBtn}
+                                onPress={() => setAttachFor(req.kind)}
+                                accessibilityRole="button"
+                                accessibilityLabel={`Anexar ${req.kind}`}
+                              >
+                                <FontAwesome5 name="paperclip" size={12} color={colors.primary} />
+                                <Text style={styles.docBtnText}>Anexar</Text>
                               </TouchableOpacity>
                               {req.allowNotHave && (
                                 <TouchableOpacity
@@ -615,6 +669,8 @@ export default function CatechesisApplyScreen() {
                                   onPress={() =>
                                     setDocsDraft((prev) => ({ ...prev, [req.kind]: { type: 'declaration', declaration: 'NOT_HAVE' } }))
                                   }
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`Não tenho ${req.kind}`}
                                 >
                                   <Text style={styles.docBtnText}>Não tenho</Text>
                                 </TouchableOpacity>
@@ -626,6 +682,7 @@ export default function CatechesisApplyScreen() {
                                     setDenomText('');
                                     setDenomFor(req.kind);
                                   }}
+                                  accessibilityRole="button"
                                 >
                                   <Text style={styles.docBtnText}>Outra denominação</Text>
                                 </TouchableOpacity>
@@ -636,71 +693,83 @@ export default function CatechesisApplyScreen() {
                       );
                     })}
                     <Text style={styles.footNote}>
-                      Os arquivos podem passar por conferência automática assistida por IA (provedor externo); a
-                      decisão é sempre da equipe. O que faltar dá para enviar depois pelo cartão da matrícula.
+                      O que faltar dá para enviar depois pelo cartão da matrícula, na tela Catequese.
                     </Text>
                   </>
                 )}
               </>
             )}
 
-            <Text style={styles.stepLabel}>4 · Consentimento</Text>
-            <TouchableOpacity style={styles.consentRow} onPress={() => setConsent((v) => !v)} activeOpacity={0.8}>
-              <View style={[styles.checkbox, consent && styles.checkboxChecked]}>
-                {consent && <Ionicons name="checkmark" size={15} color="#fff" />}
-              </View>
-              <Text style={styles.consentText}>
-                Autorizo o tratamento dos dados pessoais do catequizando para a gestão da catequese
-                (LGPD) — a equipe da turma terá acesso a nome, presença e documentos.
-              </Text>
-            </TouchableOpacity>
+            {/* Mesmo termo da tela "Termo da catequese" (um só texto vale nos dois caminhos) */}
+            <Text style={styles.stepLabel}>4 · {CATECHESIS_CONSENT_TEXT.screenTitle}</Text>
+            <Text style={styles.imageConsentTitle} accessibilityRole="header">{CATECHESIS_CONSENT_TEXT.dataTitle}</Text>
+            <Text style={styles.imageConsentText}>{CATECHESIS_CONSENT_TEXT.dataBody}</Text>
+            {/* Servidor antigo não diz se a paróquia usa a IA: mantém o aviso geral.
+                Paróquia sem a conferência: nada sobre IA (ela não roda) */}
+            {selectedClass && selectedClass.aiDocCheckAvailable === undefined && (
+              <Text style={styles.imageConsentText}>{CATECHESIS_CONSENT_TEXT.aiDocNote}</Text>
+            )}
+            <Checkbox
+              checked={consent}
+              onChange={setConsent}
+              label={CATECHESIS_CONSENT_TEXT.dataCheckbox(who?.kind === 'self')}
+            />
+            {selectedClass?.aiDocCheckAvailable === true && (
+              <>
+                <Checkbox
+                  checked={aiDocConsent}
+                  onChange={setAiDocConsent}
+                  label={CATECHESIS_CONSENT_TEXT.aiDocConsentLabel}
+                />
+                <Text style={styles.footNote}>{CATECHESIS_CONSENT_TEXT.aiDocConsentHint}</Text>
+              </>
+            )}
 
-            <Text style={styles.imageConsentTitle}>📷 Uso de imagem</Text>
-            <Text style={styles.imageConsentText}>
-              Nos encontros, celebrações e eventos podem ser feitas fotos e vídeos, usados nos murais
-              e nos canais de comunicação da paróquia. Escolha uma opção (a inscrição vale nos dois
-              casos):
-            </Text>
-            <TouchableOpacity
+            <Text style={styles.imageConsentTitle} accessibilityRole="header">{CATECHESIS_CONSENT_TEXT.imageTitle}</Text>
+            <Text style={styles.imageConsentText}>{CATECHESIS_CONSENT_TEXT.imageBody}</Text>
+            <RadioOption
+              selected={imageConsent === true}
+              onSelect={() => setImageConsent(true)}
+              label={CATECHESIS_CONSENT_TEXT.imageYes}
               style={[styles.imageOption, imageConsent === true && styles.imageOptionOn]}
-              activeOpacity={0.8}
-              onPress={() => setImageConsent(true)}
-            >
-              <View style={[styles.radio, imageConsent === true && styles.radioOn]}>
-                {imageConsent === true && <View style={styles.radioDot} />}
-              </View>
-              <Text style={styles.imageOptionText}>
-                <Text style={{ fontWeight: '700' }}>Autorizo</Text> o uso da imagem do catequizando
-                pela paróquia
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
+            />
+            <RadioOption
+              selected={imageConsent === false}
+              onSelect={() => setImageConsent(false)}
+              label={CATECHESIS_CONSENT_TEXT.imageNo}
               style={[styles.imageOption, imageConsent === false && styles.imageOptionOn]}
-              activeOpacity={0.8}
-              onPress={() => setImageConsent(false)}
-            >
-              <View style={[styles.radio, imageConsent === false && styles.radioOn]}>
-                {imageConsent === false && <View style={styles.radioDot} />}
-              </View>
-              <Text style={styles.imageOptionText}>
-                <Text style={{ fontWeight: '700' }}>Não autorizo</Text> — a equipe será avisada para
-                preservar o catequizando em fotos e vídeos
-              </Text>
-            </TouchableOpacity>
+            />
 
-            <TouchableOpacity
-              style={[styles.primaryBtn, submitting && { opacity: 0.6 }]}
-              disabled={submitting}
+            <Text style={styles.footNote}>{CATECHESIS_CONSENT_TEXT.rights}</Text>
+            <View style={styles.links}>
+              <TouchableOpacity
+                onPress={() => void Linking.openURL(`${AUTH_WEB_URL}/privacidade`)}
+                accessibilityRole="link"
+                style={styles.linkHit}
+              >
+                <Text style={styles.link}>{CATECHESIS_CONSENT_TEXT.privacyLink}</Text>
+              </TouchableOpacity>
+              <Text style={styles.linkSep}>·</Text>
+              <TouchableOpacity
+                onPress={() => void Linking.openURL(`${AUTH_WEB_URL}/termos`)}
+                accessibilityRole="link"
+                style={styles.linkHit}
+              >
+                <Text style={styles.link}>{CATECHESIS_CONSENT_TEXT.termsLink}</Text>
+              </TouchableOpacity>
+            </View>
+
+            <Button
+              label={
+                selectedClass && selectedClass.acceptingMode === 'WAITLIST'
+                  ? 'Entrar na fila de espera'
+                  : 'Enviar inscrição'
+              }
               onPress={() => void handleSubmit()}
-            >
-              <Text style={styles.primaryBtnText}>
-                {submitting
-                  ? 'Enviando...'
-                  : selectedClass && selectedClass.acceptingMode === 'WAITLIST'
-                    ? 'Entrar na fila de espera'
-                    : 'Enviar inscrição'}
-              </Text>
-            </TouchableOpacity>
+              loading={submitting}
+              busyLabel="Enviando…"
+              style={styles.submitBtn}
+            />
             <Text style={styles.footNote}>
               A matrícula fica aguardando a confirmação da coordenação. Sem batismo registrado, a
               certidão fica como pendência para levar à secretaria.
@@ -709,6 +778,23 @@ export default function CatechesisApplyScreen() {
         )}
       </ScrollView>
       </KeyboardAvoidingView>
+
+      {/* Origem do arquivo (no Android o Alert mostraria só 3 botões) */}
+      <ChoiceSheet
+        visible={attachFor !== null}
+        onClose={() => setAttachFor(null)}
+        title={attachFor ? `Anexar ${attachFor}` : 'Anexar documento'}
+        message="Fotografe, escolha da galeria ou anexe um PDF (até 8 MB)."
+        options={(() => {
+          const kind = attachFor ?? '';
+          const pick = (source: UploadSource) => () => void attachFile(kind, source);
+          return [
+            { label: 'Tirar foto', icon: 'camera', onPress: pick('camera') },
+            { label: 'Escolher da galeria', icon: 'images', onPress: pick('gallery') },
+            { label: 'Arquivo PDF', icon: 'file-pdf', onPress: pick('file') },
+          ];
+        })()}
+      />
 
       {/* Batismo em outra denominação: informar qual */}
       <Modal visible={!!denomFor} transparent animationType="fade" onRequestClose={() => setDenomFor(null)}>
@@ -723,6 +809,7 @@ export default function CatechesisApplyScreen() {
                 style={[styles.input, { marginTop: 10 }]}
                 placeholder="Ex.: Assembleia de Deus"
                 placeholderTextColor={colors.textTertiary}
+                accessibilityLabel="Igreja em que o batismo foi realizado"
                 value={denomText}
                 onChangeText={setDenomText}
                 maxLength={80}
@@ -755,7 +842,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderBottomColor: colors.border,
       backgroundColor: colors.surface,
     },
-    headerBtn: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
+    headerBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
     headerTitle: { fontSize: 17, fontWeight: '800', color: colors.text },
     scroll: { padding: 16, paddingBottom: 40 },
     empty: { alignItems: 'center', gap: 12, marginTop: 48, paddingHorizontal: 24 },
@@ -769,18 +856,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginTop: 16,
       marginBottom: 8,
     },
-    filterRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 8 },
-    filterChip: {
-      borderWidth: 1.5,
-      borderColor: colors.border,
-      borderRadius: 999,
-      paddingHorizontal: 12,
-      paddingVertical: 6,
-      backgroundColor: colors.card,
-    },
-    filterChipOn: { borderColor: colors.primary, backgroundColor: `${colors.primary}15` },
-    filterChipText: { fontSize: 12.5, fontWeight: '700', color: colors.textSecondary },
-    filterChipTextOn: { color: colors.primary },
+    filterRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 8 },
     classCard: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -805,13 +881,14 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingVertical: 12,
       marginBottom: 6,
     },
+    whoRowIcon: { flexDirection: 'row', alignItems: 'center', gap: 8 },
     whoSelected: { borderColor: colors.primary, backgroundColor: `${colors.primary}10` },
     whoText: { fontSize: 14.5, fontWeight: '600', color: colors.text },
     newChildBox: { marginTop: 4, marginBottom: 4, gap: 4 },
     fieldLabel: { fontSize: 12.5, fontWeight: '700', color: colors.textSecondary, marginTop: 6 },
     input: {
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       borderRadius: 10,
       paddingHorizontal: 12,
       paddingVertical: 10,
@@ -819,54 +896,32 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       fontSize: 15,
       backgroundColor: colors.surface,
     },
-    consentRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10 },
     imageConsentTitle: { fontSize: 14, fontWeight: '800', color: colors.text, marginTop: 14 },
     imageConsentText: { fontSize: 12.5, color: colors.textSecondary, lineHeight: 18, marginTop: 4, marginBottom: 8 },
     imageOption: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 10,
       borderWidth: 1.5,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       borderRadius: 10,
       paddingHorizontal: 12,
-      paddingVertical: 10,
       marginBottom: 8,
       backgroundColor: colors.card,
     },
     imageOptionOn: { borderColor: colors.primary, backgroundColor: colors.primary + '10' },
-    imageOptionText: { flex: 1, fontSize: 13, color: colors.text, lineHeight: 18 },
-    radio: {
-      width: 20,
-      height: 20,
-      borderRadius: 10,
-      borderWidth: 2,
-      borderColor: colors.border,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    radioOn: { borderColor: colors.primary },
-    radioDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: colors.primary },
-    checkbox: {
-      width: 24,
-      height: 24,
-      borderRadius: 7,
-      borderWidth: 2,
-      borderColor: colors.border,
-      alignItems: 'center',
-      justifyContent: 'center',
-      marginTop: 1,
-    },
-    checkboxChecked: { backgroundColor: colors.primary, borderColor: colors.primary },
-    consentText: { flex: 1, fontSize: 13, color: colors.textSecondary, lineHeight: 19 },
+    links: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 4 },
+    linkHit: { minHeight: 44, justifyContent: 'center' },
+    link: { fontSize: 13, fontWeight: '700', color: colors.primary, textDecorationLine: 'underline' },
+    linkSep: { color: colors.textTertiary },
     primaryBtn: {
       backgroundColor: colors.primary,
       borderRadius: 12,
       paddingVertical: 14,
+      minHeight: 48,
       alignItems: 'center',
+      justifyContent: 'center',
       marginTop: 16,
     },
-    primaryBtnText: { color: '#fff', fontSize: 15, fontWeight: '800' },
+    primaryBtnText: { color: colors.onPrimary, fontSize: 15, fontWeight: '800' },
+    submitBtn: { marginTop: 16 },
     footNote: { fontSize: 12, color: colors.textTertiary, marginTop: 10, lineHeight: 17 },
     docReqRow: {
       backgroundColor: colors.card,
@@ -880,16 +935,19 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     docReqRequired: { color: colors.error, fontSize: 12, fontWeight: '800' },
     docBtnRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 },
     docBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
       borderWidth: 1.5,
       borderColor: colors.primary,
       borderRadius: 10,
       paddingHorizontal: 12,
       paddingVertical: 7,
+      minHeight: 44,
     },
     docBtnText: { color: colors.primary, fontSize: 13, fontWeight: '700' },
     docChosenRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 8 },
     docChosenText: { flex: 1, fontSize: 13, fontWeight: '600', color: colors.success },
-    docRemove: { fontSize: 16, fontWeight: '800', color: colors.textSecondary, paddingHorizontal: 4 },
     denomOverlay: {
       flex: 1,
       backgroundColor: 'rgba(0,0,0,0.45)',

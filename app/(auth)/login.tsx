@@ -14,8 +14,9 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter } from 'expo-router';
 import { FontAwesome5 } from '@expo/vector-icons';
 import { useAuth, type SignedInAccount } from '../../src/context/AuthContext';
-import type { LoginData } from '../../src/services/authService';
+import { LAST_LOGIN_KEY, LEGACY_LAST_EMAIL_KEY, type LoginData } from '../../src/services/authService';
 import { biometricService, type BiometricSupport } from '../../src/services/biometricService';
+import { isSessionEnded } from '../../src/utils/sessionNotice';
 import {
   AuthButton,
   AuthCard,
@@ -33,11 +34,6 @@ import {
 } from '../../src/components/auth';
 
 type LoginStep = 'credentials' | 'twoFactor';
-
-/** Último login (e-mail ou celular) usado neste aparelho — nunca a senha */
-const LAST_LOGIN_KEY = '@parish:lastLogin';
-/** Chave antiga (só e-mail), lida uma vez para quem já tinha entrado */
-const LEGACY_LAST_EMAIL_KEY = '@parish:lastLoginEmail';
 
 /** Aviso curto de primeiro acesso neste aparelho (D4.7) */
 const showNewDeviceAlert = () => {
@@ -84,6 +80,10 @@ export default function LoginScreen() {
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, showError, clearError] = useAnnouncedError();
   const [failedAttempts, setFailedAttempts] = useState(0);
+  // Sessão que terminou sozinha (senha trocada em outro aparelho, "Sair de todos"…)
+  const [sessionNotice] = useState(() =>
+    isSessionEnded() ? 'Sua sessão terminou. Por segurança, entre de novo na sua conta.' : '',
+  );
 
   // Entrar com Face ID / digital
   const [bioSupport, setBioSupport] = useState<BiometricSupport | null>(null);
@@ -289,12 +289,14 @@ export default function LoginScreen() {
     } catch (error: any) {
       const message: string = error?.message || 'Código inválido. Tente novamente.';
       // Desafio vale 5 minutos e só uma vez — expirado, usado ou inválido,
-      // não adianta insistir no código: volta para o login
-      if (/expirad/i.test(message)) {
+      // não adianta insistir no código: volta para o login. Decide pelo `code`
+      // do servidor; o texto fica como reserva para o servidor antigo.
+      const challengeGone = error?.code === 'TWO_FACTOR_CHALLENGE_EXPIRED' || /expirad|desafio/i.test(message);
+      if (challengeGone && /expirad/i.test(message)) {
         backToCredentials('O tempo para digitar o código acabou. Entre de novo.');
-      } else if (/desafio/i.test(message)) {
+      } else if (challengeGone) {
         backToCredentials('Por segurança, entre de novo com e-mail ou celular e senha.');
-      } else if (/muitas tentativas/i.test(message)) {
+      } else if (error?.code === 'TWO_FACTOR_LOCKED' || /muitas tentativas/i.test(message)) {
         showError(message);
       } else if (error?.status === 429) {
         showError(rateLimitMessage(error?.retryAfter));
@@ -313,7 +315,7 @@ export default function LoginScreen() {
     const typed = login.trim();
     router.push({
       pathname: '/(auth)/forgot-password',
-      params: typed.includes('@') ? { email: typed } : {},
+      params: typed ? { login: typed } : {},
     } as never);
   };
 
@@ -373,6 +375,7 @@ export default function LoginScreen() {
   const renderCredentialsStep = () => (
     <AuthCard title="Entre na sua conta" subtitle="Use o e-mail ou o celular e a senha que você cadastrou.">
       <AuthErrorBox message={errorMessage} />
+      <AuthErrorBox message={errorMessage ? '' : sessionNotice} tone="info" />
 
       <AuthField
         label="E-mail ou celular"
@@ -458,9 +461,8 @@ export default function LoginScreen() {
 
   return (
     <AuthScreen subtitle={step === 'twoFactor' ? 'Só mais um passo' : 'Sua comunidade, mais perto de você'}>
-      {step === 'twoFactor' ? renderTwoFactorStep() : renderCredentialsStep()}
-
-      {/* Mapa das igrejas: aberto a quem ainda não tem conta */}
+      {/* Mapa das igrejas, aberto a quem não tem conta: vem antes do login para
+          quem só quer o horário da Missa não achar que precisa se cadastrar */}
       {step === 'credentials' && (
         <TouchableOpacity
           style={styles.nearbyButton}
@@ -472,12 +474,14 @@ export default function LoginScreen() {
             <FontAwesome5 name="church" size={16} color={palette.link} />
           </View>
           <View style={{ flex: 1 }}>
-            <Text style={styles.nearbyTitle}>Encontrar missas perto</Text>
-            <Text style={styles.nearbySub}>Veja igrejas e horários no mapa, sem precisar entrar</Text>
+            <Text style={styles.nearbyTitle}>Ver horários de Missa sem entrar</Text>
+            <Text style={styles.nearbySub}>Igrejas e horários no mapa, sem criar conta</Text>
           </View>
           <FontAwesome5 name="chevron-right" size={13} color={colors.textTertiary} />
         </TouchableOpacity>
       )}
+
+      {step === 'twoFactor' ? renderTwoFactorStep() : renderCredentialsStep()}
 
       <View style={styles.legal}>
         <AuthLink label="Privacidade" onPress={() => Linking.openURL(`${AUTH_WEB_URL}/privacidade`)} style={styles.legalLink} />
@@ -536,7 +540,7 @@ const createStyles = (colors: AuthColors, palette: AuthPalette) =>
       flexDirection: 'row',
       alignItems: 'center',
       gap: 12,
-      marginTop: 16,
+      marginBottom: 12,
       padding: 14,
       borderRadius: 16,
       backgroundColor: colors.card,

@@ -1,4 +1,4 @@
-import api, { getErrorMessage } from '../config/api';
+import api from '../config/api';
 import { cachedFetch } from '../utils/offlineCache';
 
 // ============================================
@@ -27,26 +27,30 @@ export interface ClergyMessage {
 
 /**
  * Feed da Palavra do Pastor (com cache offline: o app mostra as últimas
- * mensagens mesmo sem internet — roadmap 4.7).
+ * mensagens mesmo sem internet — roadmap 4.7). `cachedAt` vem quando a lista é
+ * a salva de antes (a tela avisa), junto com o `error` que levou ao cache (sem
+ * internet × servidor). Sem rede e sem cache, o erro sai como veio, para a tela
+ * distinguir sem internet × servidor × plano.
  */
 export const getClergyMessages = async (
   limit = 20,
   communityId?: string,
-): Promise<{ messages: ClergyMessage[]; fromCache: boolean }> => {
-  try {
-    const cacheKey = communityId
-      ? `clergy-messages:${communityId}:${limit}`
-      : `clergy-messages:${limit}`;
-    const result = await cachedFetch<ClergyMessage[]>(cacheKey, async () => {
-      const response = await api.get<ClergyMessage[]>('/clergy-messages', {
-        params: { limit, ...(communityId ? { communityId } : {}) },
-      });
-      return response.data;
+): Promise<{ messages: ClergyMessage[]; fromCache: boolean; cachedAt?: number; error?: unknown }> => {
+  const cacheKey = communityId
+    ? `clergy-messages:${communityId}:${limit}`
+    : `clergy-messages:${limit}`;
+  const result = await cachedFetch<ClergyMessage[]>(cacheKey, async () => {
+    const response = await api.get<ClergyMessage[]>('/clergy-messages', {
+      params: { limit, ...(communityId ? { communityId } : {}) },
     });
-    return { messages: result.data, fromCache: result.fromCache };
-  } catch (error) {
-    throw new Error(getErrorMessage(error));
-  }
+    return response.data;
+  });
+  return {
+    messages: result.data,
+    fromCache: result.fromCache,
+    cachedAt: result.cachedAt,
+    error: result.error,
+  };
 };
 
 export const getAudienceLabel = (message: ClergyMessage): string => {

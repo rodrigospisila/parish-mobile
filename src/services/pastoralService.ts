@@ -1,9 +1,8 @@
-﻿import api, { USE_MOCK } from '../config/api';
+﻿import api, { USE_MOCK, getErrorMessage } from '../config/api';
 import { EventType } from '../types';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { cachedFetch } from '../utils/offlineCache';
-import { enqueueWrite, isNetworkError } from '../utils/offlineQueue';
-import { isPlanRequiredError } from '../utils/planErrors';
+import { dropQueuedWrites, enqueueWrite, isNetworkError } from '../utils/offlineQueue';
 
 /**
  * Resultado de uma escrita que pode ser enfileirada offline (roadmap 4.7):
@@ -177,6 +176,8 @@ export interface UserRoster {
   parishName?: string | null;
   /** HH:MM da escala sem evento (agenda fixa) — hora exibida sem fuso */
   startTime?: string | null;
+  /** Escala sem evento: `eventDate` é só o dia (a API antiga não manda) */
+  isStandalone?: boolean | null;
   responsibilities: string;
   /** Nome do cônjuge escalado JUNTO nesta mesma escala (regra casais juntos) */
   coupleWith?: string | null;
@@ -188,6 +189,20 @@ export interface UserRoster {
   pastoralGroupName?: string | null;
   /** O usuário é líder do grupo — pode responder pela equipe */
   isGroupLeader?: boolean;
+  /** Situação da escala; CANCELLED não pede resposta (a API antiga não manda) */
+  scheduleStatus?: 'OPEN' | 'CLOSED' | 'COMPLETED' | 'CANCELLED' | null;
+  /** Pedido de troca PENDENTE desta atribuição (a API antiga não manda) */
+  pendingSwapId?: string | null;
+}
+
+/** Próximas escalas + de onde vieram (cache offline depois de uma falha). */
+export interface UpcomingRostersResult {
+  rosters: UserRoster[];
+  fromCache: boolean;
+  /** Quando o dado do cache foi salvo (ms) */
+  cachedAt?: number;
+  /** Erro que levou ao cache (escolhe "Sem conexão" × "Não foi possível atualizar") */
+  error?: unknown;
 }
 
 export interface ScheduleTeamMember {
@@ -327,13 +342,27 @@ const saveConfirmations = async (
 };
 
 /**
- * Confirma presença em uma escala
+ * Texto do item da fila offline: leva o título do evento para o aviso de
+ * resposta recusada depois (ex.: Confirmar presença em "Missa 18:00").
  */
-export const confirmRosterPresence = async (rosterId: string): Promise<WriteOutcome> => {
+const queuedDescription = (action: string, eventTitle?: string): string =>
+  eventTitle ? `${action} em "${eventTitle}"` : `${action} na escala`;
+
+/**
+ * Confirma presença em uma escala. `startsAt` (ms) = início da escala: a
+ * resposta feita sem internet não é mais enviada depois dele.
+ */
+export const confirmRosterPresence = async (
+  rosterId: string,
+  eventTitle?: string,
+  startsAt?: number,
+): Promise<WriteOutcome> => {
   try {
     if (!USE_MOCK) {
       // API real - confirmar participação na escala
       await api.patch(`/schedules/assignments/${rosterId}/confirm`);
+      // Resposta antiga da fila (sem internet) não pode sobrescrever esta
+      await dropQueuedWrites(`/schedules/assignments/${rosterId}/`);
       return 'ok';
     }
 
@@ -350,7 +379,9 @@ export const confirmRosterPresence = async (rosterId: string): Promise<WriteOutc
       await enqueueWrite({
         method: 'patch',
         path: `/schedules/assignments/${rosterId}/confirm`,
-        description: 'Confirmar presença na escala',
+        description: queuedDescription('Confirmar presença', eventTitle),
+        label: eventTitle,
+        expiresAt: startsAt,
       });
       return 'queued';
     }
@@ -362,12 +393,15 @@ export const declineRosterPresence = async (
   rosterId: string,
   reason?: string,
   declineCouple = false,
+  eventTitle?: string,
+  startsAt?: number,
 ): Promise<WriteOutcome> => {
   const payload = reason || declineCouple ? { ...(reason ? { reason } : {}), ...(declineCouple ? { declineCouple: true } : {}) } : undefined;
   try {
     if (!USE_MOCK) {
       // API real - recusar participação na escala (com justificativa opcional, 4.6)
       await api.patch(`/schedules/assignments/${rosterId}/decline`, payload);
+      await dropQueuedWrites(`/schedules/assignments/${rosterId}/`);
       return 'ok';
     }
 
@@ -385,19 +419,19 @@ export const declineRosterPresence = async (
         method: 'patch',
         path: `/schedules/assignments/${rosterId}/decline`,
         body: payload,
-        description: 'Declinar presença na escala',
+        description: queuedDescription('Recusar presença', eventTitle),
+        label: eventTitle,
+        expiresAt: startsAt,
       });
       return 'queued';
     }
-    console.error('Erro ao declinar presença:', error);
+    console.error('Erro ao recusar presença:', error);
     return 'error';
   }
 };
 /**
- * Busca todos os membros escalados para uma escala específica
- */
-/**
  * Líder do grupo responde (confirma/recusa) a escala em nome de TODA a equipe.
+ * Lança Error com a mensagem do servidor em português (ex.: prazo encerrado).
  */
 export const respondGroupPresence = async (
   scheduleId: string,
@@ -405,28 +439,31 @@ export const respondGroupPresence = async (
   action: 'confirm' | 'decline',
   reason?: string,
 ): Promise<void> => {
-  await api.patch('/schedules/assignments/group/respond', {
-    scheduleId,
-    pastoralGroupId,
-    action,
-    ...(reason ? { reason } : {}),
-  });
+  try {
+    await api.patch('/schedules/assignments/group/respond', {
+      scheduleId,
+      pastoralGroupId,
+      action,
+      ...(reason ? { reason } : {}),
+    });
+  } catch (error) {
+    throw new Error(getErrorMessage(error));
+  }
 };
 
+/**
+ * Membros escalados numa escala. Falha é relançada: a tela distingue "ninguém
+ * escalado" de "não carregou".
+ */
 export const getScheduleTeam = async (scheduleId: string): Promise<ScheduleTeamMember[]> => {
-  try {
-    const response = await api.get(`/schedules/assignments/all?scheduleId=${scheduleId}`);
-    return (response.data || []).map((a: any) => ({
-      assignmentId: a.id,
-      memberName: a.member?.fullName || 'Membro',
-      role: a.role || 'Participação',
-      status: a.status as 'PENDING' | 'CONFIRMED' | 'DECLINED',
-      checkedIn: !!a.checkedIn,
-    }));
-  } catch (error) {
-    console.error('Erro ao buscar equipe da escala:', error);
-    return [];
-  }
+  const response = await api.get(`/schedules/assignments/all?scheduleId=${scheduleId}`);
+  return (response.data || []).map((a: any) => ({
+    assignmentId: a.id,
+    memberName: a.member?.fullName || 'Membro',
+    role: a.role || 'Participação',
+    status: a.status as 'PENDING' | 'CONFIRMED' | 'DECLINED',
+    checkedIn: !!a.checkedIn,
+  }));
 };
 
 /**
@@ -475,7 +512,9 @@ export const getGlobalPastorals = async (): Promise<GlobalPastoral[]> => {
 // ============================================
 
 /**
- * Busca todas as pastorais de uma comunidade
+ * Busca todas as pastorais de uma comunidade. Falha é relançada (inclusive o
+ * 403 do plano, que a tela trata com trackPlan): "nenhuma pastoral" só quando
+ * a lista veio vazia de verdade.
  */
 export const getPastorals = async (communityId: string): Promise<Pastoral[]> => {
   if (USE_MOCK) {
@@ -487,17 +526,12 @@ export const getPastorals = async (communityId: string): Promise<Pastoral[]> => 
     });
   }
 
-  try {
-    const response = await api.get('/pastorals/community', {
-      params: { communityId },
-    });
-    
-    const communityPastorals: CommunityPastoral[] = response.data;
-    return communityPastorals.map(convertToPastoral);
-  } catch (error) {
-    console.error('Erro ao buscar pastorais:', error);
-    return [];
-  }
+  const response = await api.get('/pastorals/community', {
+    params: { communityId },
+  });
+
+  const communityPastorals: CommunityPastoral[] = response.data;
+  return communityPastorals.map(convertToPastoral);
 };
 
 /**
@@ -666,9 +700,11 @@ export const getServiceRostersByEventId = async (eventId: string): Promise<Servi
 // ============================================
 
 /**
- * Busca as próximas escalas do usuário logado
+ * Busca as próximas escalas do usuário logado. Sem rede, devolve o último dado
+ * salvo com `fromCache` (a tela avisa que é de antes); sem cache, relança o
+ * erro (inclusive o 403 do plano) — a tela mostra o erro, nunca "não está escalado".
  */
-export const getUserUpcomingRosters = async (userId: string): Promise<UserRoster[]> => {
+export const getUserUpcomingRosters = async (userId: string): Promise<UpcomingRostersResult> => {
   if (USE_MOCK) {
     const confirmations = await loadConfirmations();
 
@@ -717,76 +753,85 @@ export const getUserUpcomingRosters = async (userId: string): Promise<UserRoster
           },
         ];
 
-        resolve(mockUserRosters);
+        resolve({ rosters: mockUserRosters, fromCache: false });
       }, 300);
     });
   }
 
   // Resiliência offline (Fase 4.7): network-first com fallback para o cache.
-  // O app abre as escalas do usuário mesmo sem internet.
-  try {
-    const result = await cachedFetch<UserRoster[]>(`upcoming-rosters:${userId}`, async () => {
-      const response = await api.get('/schedules/my-assignments');
+  // O app abre as escalas do usuário mesmo sem internet. Fora do plano, o
+  // cachedFetch limpa o cache e relança o 403 (a tela mostra o estado calmo).
+  const result = await cachedFetch<UserRoster[]>(`upcoming-rosters:${userId}`, async () => {
+    const response = await api.get('/schedules/my-assignments');
 
-      if (response.data.message || !response.data.upcoming) {
-        return [];
+    // Só a falta da lista significa "sem escalas": um `message` no corpo (ex.:
+    // "sem cadastro de membro") não pode esconder escalas que vieram junto
+    if (!Array.isArray(response.data?.upcoming)) {
+      return [];
+    }
+
+    return response.data.upcoming.map((assignment: any): UserRoster => {
+      let confirmationStatus: RosterConfirmationStatus = 'pending';
+      if (assignment.checkedIn) {
+        confirmationStatus = 'checked_in';
+      } else if (assignment.status === 'CONFIRMED') {
+        confirmationStatus = 'confirmed';
+      } else if (assignment.status === 'DECLINED') {
+        confirmationStatus = 'declined';
       }
 
-      return response.data.upcoming.map((assignment: any): UserRoster => {
-        let confirmationStatus: RosterConfirmationStatus = 'pending';
-        if (assignment.checkedIn) {
-          confirmationStatus = 'checked_in';
-        } else if (assignment.status === 'CONFIRMED') {
-          confirmationStatus = 'confirmed';
-        } else if (assignment.status === 'DECLINED') {
-          confirmationStatus = 'declined';
-        }
-
-        return {
-          id: assignment.id,
-          scheduleId: assignment.schedule?.id || '',
-          eventId: assignment.schedule?.event?.id || '',
-          eventTitle: assignment.schedule?.event?.title || assignment.schedule?.title || 'Evento',
-          eventDate: assignment.schedule?.date,
-          eventLocation: assignment.schedule?.event?.location || 'A definir',
-          eventType: assignment.schedule?.event?.type || 'OTHER',
-          pastoralName:
-            assignment.schedule?.community?.name ||
-            assignment.schedule?.event?.community?.name ||
-            'Comunidade',
-          communityName:
-            assignment.schedule?.community?.name ??
-            assignment.schedule?.event?.community?.name ??
-            null,
-          parishName:
-            assignment.schedule?.community?.parish?.name ??
-            assignment.schedule?.event?.community?.parish?.name ??
-            null,
-          startTime: assignment.schedule?.startTime ?? null,
-          responsibilities: assignment.role || 'Participação',
-          coupleWith: assignment.coupleWith ?? null,
-          confirmationStatus,
-          checkedIn: !!assignment.checkedIn,
-          confirmedAt: assignment.checkedInAt,
-          pastoralGroupId: assignment.pastoralGroup?.id ?? null,
-          pastoralGroupName: assignment.pastoralGroup?.name ?? null,
-          isGroupLeader: !!assignment.isGroupLeader,
-        };
-      });
+      return {
+        ...mapRosterSchedule(assignment),
+        coupleWith: assignment.coupleWith ?? null,
+        confirmationStatus,
+        pastoralGroupId: assignment.pastoralGroup?.id ?? null,
+        pastoralGroupName: assignment.pastoralGroup?.name ?? null,
+        isGroupLeader: !!assignment.isGroupLeader,
+        pendingSwapId: assignment.pendingSwapId ?? null,
+      };
     });
+  });
 
-    return result.data;
-  } catch (error) {
-    // Fora do plano: a tela Minha Escala mostra o estado calmo (rota "minhas":
-    // quem decide é o servidor, pela comunidade das escalas da pessoa)
-    if (isPlanRequiredError(error)) throw error;
-    console.error('Erro ao buscar escalas do usuário (sem cache disponível):', error);
-    return [];
-  }
+  return {
+    rosters: result.data,
+    fromCache: result.fromCache,
+    cachedAt: result.cachedAt,
+    error: result.error,
+  };
 };
 
 /**
- * Busca o histórico de escalas do usuário
+ * Campos comuns de uma atribuição de `GET /schedules/my-assignments`
+ * (`upcoming` e `past`). Escala da agenda fixa não tem evento: o título vem da
+ * escala, o local é o gravado na própria escala (`schedule.location`, API nova;
+ * sem ele a linha some) e a comunidade vem de `schedule.community`.
+ */
+const mapRosterSchedule = (assignment: any) => {
+  const schedule = assignment.schedule;
+  const community = schedule?.community ?? schedule?.event?.community ?? null;
+  return {
+    id: assignment.id,
+    scheduleId: schedule?.id || '',
+    eventId: schedule?.event?.id || '',
+    eventTitle: schedule?.event?.title || schedule?.title || 'Escala',
+    eventDate: schedule?.date,
+    eventLocation: schedule?.location || schedule?.event?.location || '',
+    eventType: (schedule?.event?.type || 'OTHER') as EventType,
+    pastoralName: community?.name || 'Comunidade',
+    communityName: community?.name ?? null,
+    parishName: community?.parish?.name ?? null,
+    startTime: schedule?.startTime ?? null,
+    isStandalone: schedule?.isStandalone ?? null,
+    scheduleStatus: schedule?.status ?? null,
+    responsibilities: assignment.role || 'Participação',
+    checkedIn: !!assignment.checkedIn,
+    confirmedAt: assignment.checkedInAt,
+  };
+};
+
+/**
+ * Busca o histórico de escalas do usuário. Falha é relançada: a tela distingue
+ * "nenhuma participação" de "não carregou".
  */
 export const getUserRosterHistory = async (userId: string): Promise<UserRoster[]> => {
   if (USE_MOCK) {
@@ -829,42 +874,28 @@ export const getUserRosterHistory = async (userId: string): Promise<UserRoster[]
     });
   }
 
-  try {
-    const response = await api.get('/schedules/my-assignments');
-    
-    if (!response.data.past) {
-      return [];
-    }
+  const response = await api.get('/schedules/my-assignments');
 
-    return response.data.past.map((assignment: any) => {
-      let confirmationStatus: RosterConfirmationStatus = 'declined';
-      if (assignment.checkedIn) {
-        confirmationStatus = 'checked_in';
-      } else if (assignment.status === 'CONFIRMED') {
-        confirmationStatus = 'confirmed';
-      } else if (assignment.status === 'PENDING') {
-        confirmationStatus = 'pending';
-      }
-
-      return {
-        id: assignment.id,
-        scheduleId: assignment.schedule?.id || '',
-        eventId: assignment.schedule?.event?.id || '',
-        eventTitle: assignment.schedule?.event?.title || 'Evento',
-        eventDate: assignment.schedule?.date,
-        eventLocation: assignment.schedule?.event?.location || 'A definir',
-        eventType: assignment.schedule?.event?.type || 'OTHER',
-        pastoralName: assignment.schedule?.event?.community?.name || 'Pastoral',
-        responsibilities: assignment.role || 'Participação',
-        confirmationStatus,
-        checkedIn: !!assignment.checkedIn,
-        confirmedAt: assignment.checkedInAt,
-      };
-    });
-  } catch (error) {
-    console.error('Erro ao buscar histórico de escalas:', error);
+  if (!Array.isArray(response.data?.past)) {
     return [];
   }
+
+  return response.data.past.map((assignment: any): UserRoster => {
+    let confirmationStatus: RosterConfirmationStatus = 'declined';
+    if (assignment.checkedIn) {
+      confirmationStatus = 'checked_in';
+    } else if (assignment.status === 'CONFIRMED') {
+      confirmationStatus = 'confirmed';
+    } else if (assignment.status === 'PENDING') {
+      confirmationStatus = 'pending';
+    }
+
+    return {
+      ...mapRosterSchedule(assignment),
+      coupleWith: assignment.coupleWith ?? null,
+      confirmationStatus,
+    };
+  });
 };
 
 // ============================================
@@ -984,10 +1015,13 @@ export const getCoordinatorOverview = async (communityId?: string | null): Promi
  */
 export const declineRosterPresenceWithCouple = async (
   rosterId: string,
+  eventTitle?: string,
+  startsAt?: number,
 ): Promise<{ outcome: WriteOutcome; coupleDeclined: string | null }> => {
   const payload = { declineCouple: true };
   try {
     const res = await api.patch(`/schedules/assignments/${rosterId}/decline`, payload);
+    await dropQueuedWrites(`/schedules/assignments/${rosterId}/`);
     return { outcome: 'ok', coupleDeclined: res.data?.coupleDeclined ?? null };
   } catch (error) {
     if (isNetworkError(error)) {
@@ -995,11 +1029,13 @@ export const declineRosterPresenceWithCouple = async (
         method: 'patch',
         path: `/schedules/assignments/${rosterId}/decline`,
         body: payload,
-        description: 'Declinar presença na escala (casal)',
+        description: queuedDescription('Recusar presença do casal', eventTitle),
+        label: eventTitle,
+        expiresAt: startsAt,
       });
       return { outcome: 'queued', coupleDeclined: null };
     }
-    console.error('Erro ao declinar presença em casal:', error);
+    console.error('Erro ao recusar presença em casal:', error);
     return { outcome: 'error', coupleDeclined: null };
   }
 };

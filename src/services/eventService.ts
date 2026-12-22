@@ -1,4 +1,7 @@
-import api, { getErrorMessage } from '../config/api';
+import axios from 'axios';
+// USE_MOCK de config/api só vale em desenvolvimento (__DEV__): uma
+// atualização de produção nunca mostra dados fictícios
+import api, { USE_MOCK, getErrorMessage } from '../config/api';
 import { EventType as BackendEventType, eventTypeLabels, eventTypeColors } from '../types';
 
 // ============================================
@@ -143,12 +146,6 @@ export interface ServiceRoster {
 }
 
 // ============================================
-// CONFIGURAÇÃO
-// ============================================
-
-const USE_MOCK = process.env.EXPO_PUBLIC_USE_MOCK === 'true';
-
-// ============================================
 // HELPERS
 // ============================================
 
@@ -186,7 +183,7 @@ export function getEventTypeLabel(type: EventType): string {
  * Retorna a cor do tipo de evento
  */
 export function getEventTypeColor(type: EventType): string {
-  return eventTypeColors[type] || '#757575';
+  return eventTypeColors[type] || eventTypeColors.OTHER;
 }
 
 // ============================================
@@ -222,10 +219,15 @@ export const getNextMass = async (communityId: string): Promise<Event | null> =>
  * Busca todos os eventos para a comunidade do usuário.
  * Com `onlyMyPastorals`, retorna apenas eventos em que alguma pastoral
  * do usuário está envolvida.
+ * `includeCancelled=1`: o servidor novo deixa de mandar o evento cancelado ao
+ * fiel, a menos que o app peça — o Calendário mostra o cancelado riscado com o
+ * selo "Cancelado" (o servidor antigo ignora o parâmetro e já manda tudo).
+ * `from`/`to` limitam pelo início do evento (filtro no banco): sem eles a
+ * comunidade inteira, desde sempre, viria a cada abertura do Calendário.
  */
 export const getCommunityEvents = async (
   communityId: string,
-  options?: { onlyMyPastorals?: boolean },
+  options?: { onlyMyPastorals?: boolean; from?: Date; to?: Date },
 ): Promise<Event[]> => {
   if (USE_MOCK) {
     return mockGetCommunityEvents(communityId);
@@ -235,7 +237,10 @@ export const getCommunityEvents = async (
     const response = await api.get<Event[]>('/events', {
       params: {
         communityId,
+        includeCancelled: '1',
         ...(options?.onlyMyPastorals ? { onlyMyPastorals: 'true' } : {}),
+        ...(options?.from ? { from: options.from.toISOString() } : {}),
+        ...(options?.to ? { to: options.to.toISOString() } : {}),
       },
     });
     return response.data;
@@ -248,6 +253,8 @@ export const getCommunityEvents = async (
  * Busca as ocorrências da AGENDA FIXA (Missa/Confissão/Adoração/Terço) num
  * período e as converte em "eventos" virtuais (isFixed) para exibir no
  * calendário junto dos eventos reais. São somente-leitura (não editáveis).
+ * Falha relança o erro original (o Calendário guarda a última lista boa e
+ * avisa que ela é de antes; lista vazia aqui pareceria "não há missas").
  */
 export const getFixedOccurrences = async (
   communityId: string,
@@ -256,31 +263,26 @@ export const getFixedOccurrences = async (
 ): Promise<Event[]> => {
   if (USE_MOCK) return [];
 
-  try {
-    const response = await api.get<any[]>('/mass-schedules/occurrences', {
-      params: { communityId, from: from.toISOString(), to: to.toISOString() },
-    });
-    return (response.data || []).map((occ) => ({
-      id: occ.id,
-      title: occ.title,
-      type: (occ.type === 'MASS' ? 'MASS' : 'OTHER') as EventType,
-      startDate: occ.start,
-      endDate: occ.end,
-      location: occ.community?.name,
-      isRecurring: true,
-      isPublic: true,
-      status: 'PUBLISHED' as EventStatus,
-      communityId: occ.community?.id ?? communityId,
-      isFixed: true,
-      fixedType: occ.type,
-      cancelled: occ.cancelled === true,
-      cancelReason: occ.cancelReason ?? null,
-      happeningNow: occ.happeningNow === true && occ.cancelled !== true,
-    }));
-  } catch (error) {
-    console.error('Erro ao carregar agenda fixa:', error);
-    return []; // não bloqueia o calendário
-  }
+  const response = await api.get<any[]>('/mass-schedules/occurrences', {
+    params: { communityId, from: from.toISOString(), to: to.toISOString() },
+  });
+  return (response.data || []).map((occ) => ({
+    id: occ.id,
+    title: occ.title,
+    type: (occ.type === 'MASS' ? 'MASS' : 'OTHER') as EventType,
+    startDate: occ.start,
+    endDate: occ.end,
+    location: occ.community?.name,
+    isRecurring: true,
+    isPublic: true,
+    status: 'PUBLISHED' as EventStatus,
+    communityId: occ.community?.id ?? communityId,
+    isFixed: true,
+    fixedType: occ.type,
+    cancelled: occ.cancelled === true,
+    cancelReason: occ.cancelReason ?? null,
+    happeningNow: occ.happeningNow === true && occ.cancelled !== true,
+  }));
 };
 
 /**
@@ -379,16 +381,27 @@ export const getEventWithRosters = async (event: Event): Promise<EventWithRoster
     return mockGetEventWithRosters(event);
   }
 
+  // Sem resposta ou servidor fora (5xx): a tela precisa saber que NÃO carregou
+  // (senão diria "Nenhuma escala de serviço cadastrada"). Recusa 4xx (plano da
+  // comunidade, permissão do servidor antigo) = o fiel não vê os escalados.
+  const isTransient = (error: unknown) =>
+    !axios.isAxiosError(error) || !error.response || error.response.status >= 500;
+
+  const [fullEventResult, schedulesResult] = await Promise.allSettled([
+    api.get<Event>(`/events/${event.id}`),
+    api.get(`/schedules?eventId=${event.id}`),
+  ]);
+  for (const result of [fullEventResult, schedulesResult]) {
+    if (result.status === 'rejected' && isTransient(result.reason)) throw result.reason;
+  }
+  // Evento sem detalhe disponível: mostra o que a lista trouxe, sem escalas
+  if (fullEventResult.status === 'rejected') return { ...event, serviceRosters: [] };
+
   try {
-    // A escala é opcional: se /schedules falhar (rede, ou 403 do plano da
+    // A escala é opcional: se /schedules for recusada (403 do plano da
     // comunidade em servidor antigo), o detalhe do evento continua completo —
-    // só sem os escalados. Antes o Promise.all descartava o evento inteiro.
-    const [fullEventResult, schedulesResult] = await Promise.allSettled([
-      getEventById(event.id),
-      api.get(`/schedules?eventId=${event.id}`),
-    ]);
-    if (fullEventResult.status === 'rejected') throw fullEventResult.reason;
-    const fullEvent = fullEventResult.value;
+    // só sem os escalados.
+    const fullEvent = fullEventResult.value.data;
 
     const schedules: any[] = schedulesResult.status === 'fulfilled' ? schedulesResult.value.data || [] : [];
 

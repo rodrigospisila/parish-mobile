@@ -1,6 +1,7 @@
 import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
+import Constants from 'expo-constants';
 import * as Device from 'expo-device';
 import { secureDelete, secureGet, secureSet } from '../utils/secureStorage';
 
@@ -101,15 +102,22 @@ export const getDeviceName = (): string => {
   return ascii || Platform.OS;
 };
 
+/** Versão do app instalada (a do app.json embutida no pacote) */
+const APP_VERSION = String(Constants.expoConfig?.version ?? '').replace(/[^\x20-\x7E]/g, '');
+
 /**
  * Cabeçalhos de identificação do dispositivo enviados em TODAS as requisições
  * (inclusive login e refresh) — o backend usa para reconhecer "novo aparelho".
+ * Versão e plataforma permitem à API medir quem ainda usa uma versão antiga
+ * antes de mudar um contrato (iOS e Android saem em datas diferentes).
  */
 export const getDeviceHeaders = async (): Promise<Record<string, string>> => {
   const deviceId = await getDeviceId();
   return {
     'X-Device-Id': deviceId,
     'X-Device-Name': getDeviceName(),
+    'X-App-Platform': Platform.OS,
+    ...(APP_VERSION ? { 'X-App-Version': APP_VERSION } : {}),
   };
 };
 
@@ -272,6 +280,56 @@ const emitPasswordChangeRequired = () => {
 };
 
 // ============================================
+// ACEITE DOS TERMOS PENDENTE (servidor com TERMS_ENFORCEMENT=on)
+// ============================================
+
+/** Código do 403 quando a conta precisa aceitar os termos vigentes */
+export const TERMS_ACCEPTANCE_REQUIRED = 'TERMS_ACCEPTANCE_REQUIRED';
+
+type TermsRequiredListener = () => void;
+const termsRequiredListeners = new Set<TermsRequiredListener>();
+
+/**
+ * Termos mudaram com o app aberto (ou a consulta da abertura falhou): o aviso
+ * de aceite escuta e reconsulta, em vez de cada tela mostrar só o erro.
+ */
+export const onTermsAcceptanceRequired = (listener: TermsRequiredListener): (() => void) => {
+  termsRequiredListeners.add(listener);
+  return () => termsRequiredListeners.delete(listener);
+};
+
+const emitTermsAcceptanceRequired = () => {
+  termsRequiredListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // ouvinte não pode quebrar o interceptor
+    }
+  });
+};
+
+// ============================================
+// SESSÃO ENCERRADA
+// ============================================
+
+/** Mesma frase da API para o refresh recusado */
+export const SESSION_ENDED_MESSAGE = 'Sua sessão terminou. Entre de novo na sua conta.';
+
+/**
+ * Erro entregue às telas quando a sessão acabou de vez: 401 com frase simples
+ * (servidor antigo responde "Refresh token expirado"; sem refresh guardado o
+ * erro nem era do axios e virava "Ocorreu um erro inesperado").
+ */
+const sessionEndedError = (config: InternalAxiosRequestConfig): AxiosError =>
+  new AxiosError(SESSION_ENDED_MESSAGE, 'ERR_SESSION_ENDED', config, undefined, {
+    data: { statusCode: 401, message: SESSION_ENDED_MESSAGE },
+    status: 401,
+    statusText: 'Unauthorized',
+    headers: {},
+    config,
+  });
+
+// ============================================
 // INTERCEPTOR DE REQUEST
 // ============================================
 
@@ -400,6 +458,11 @@ api.interceptors.response.use(
       return Promise.reject(error);
     }
 
+    if (error.response?.status === 403 && (error.response?.data as any)?.code === TERMS_ACCEPTANCE_REQUIRED) {
+      emitTermsAcceptanceRequired();
+      return Promise.reject(error);
+    }
+
     // Se o erro for 401 (Unauthorized) e não for uma tentativa de retry
     if (error.response?.status === 401 && !originalRequest._retry) {
       // Se for a rota de refresh, não tenta novamente
@@ -448,17 +511,23 @@ api.interceptors.response.use(
         }
 
         // Tenta renovar o token (com os cabeçalhos de dispositivo — o backend
-        // pode vincular o refresh token ao aparelho)
+        // pode vincular o refresh token ao aparelho). O axios global não tem
+        // prazo: sem este, um servidor travado prenderia todas as telas na fila
+        // (o tempo esgotado cai no ramo temporário abaixo e libera a fila).
         const response = await axios.post(
           `${API_URL}/auth/refresh`,
           { refreshToken },
-          { headers: await getDeviceHeaders() },
+          { headers: await getDeviceHeaders(), timeout: 15000 },
         );
 
-        const { accessToken: newAccessToken, refreshToken: newRefreshToken } = response.data;
+        const { accessToken: newAccessToken, refreshToken: newRefreshToken } = response.data ?? {};
+        if (typeof newAccessToken !== 'string' || !newAccessToken) {
+          // Resposta fora do contrato: problema do servidor, não da sessão
+          throw new AxiosError('Resposta de renovação sem token de acesso', 'ERR_BAD_RESPONSE', originalRequest);
+        }
 
-        // Salva os novos tokens
-        await saveTokens(newAccessToken, newRefreshToken);
+        // Salva os novos tokens (sem refresh novo na resposta, segue o atual)
+        await saveTokens(newAccessToken, typeof newRefreshToken === 'string' && newRefreshToken ? newRefreshToken : refreshToken);
         refreshBlockedUntil = 0;
         lastTemporaryRefreshError = null;
 
@@ -469,24 +538,26 @@ api.interceptors.response.use(
         originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
         return api(originalRequest);
       } catch (refreshError) {
-        processQueue(refreshError, null);
         // Só desloga quando o SERVIDOR recusa o refresh (401/403: token
         // inválido, expirado, revogado) ou não há refresh token guardado.
-        // Limite (429), servidor com problema (5xx) ou falha de REDE são
-        // TEMPORÁRIOS: mantém os tokens, não desloga e tenta de novo depois
-        // (respeitando o Retry-After) — o app segue com o cache offline.
+        // Limite (429), servidor com problema (5xx), tempo esgotado ou falha de
+        // REDE são TEMPORÁRIOS: mantém os tokens, não desloga e tenta de novo
+        // depois (respeitando o Retry-After) — o app segue com o cache offline.
         const status = axios.isAxiosError(refreshError) ? refreshError.response?.status : undefined;
         const sessionRejected = status === 401 || status === 403 || !axios.isAxiosError(refreshError);
         if (sessionRejected) {
+          const ended = sessionEndedError(originalRequest);
+          processQueue(ended, null);
           refreshBlockedUntil = 0;
           lastTemporaryRefreshError = null;
           await clearTokens();
           emitAuthFailure();
-        } else {
-          const waitSeconds = getRetryAfterSeconds(refreshError) ?? TEMPORARY_REFRESH_BACKOFF_SECONDS;
-          refreshBlockedUntil = Date.now() + waitSeconds * 1000;
-          lastTemporaryRefreshError = refreshError;
+          return Promise.reject(ended);
         }
+        processQueue(refreshError, null);
+        const waitSeconds = getRetryAfterSeconds(refreshError) ?? TEMPORARY_REFRESH_BACKOFF_SECONDS;
+        refreshBlockedUntil = Date.now() + waitSeconds * 1000;
+        lastTemporaryRefreshError = refreshError;
         return Promise.reject(refreshError);
       } finally {
         isRefreshing = false;
@@ -539,11 +610,14 @@ export const getErrorMessage = (error: any): string => {
   if (axios.isAxiosError(error)) {
     const axiosError = error as AxiosError<ApiError>;
     
-    // Erro de rede — inclui o motivo técnico quando houver (ex.: falha de
-    // TLS/DNS), para diagnóstico em campo sem precisar de logs
+    // Sem resposta do servidor: frase simples, sem o texto técnico do axios em
+    // inglês ("timeout of 30000ms exceeded", "Request aborted") — mesmos
+    // casos do describeLoadError das telas
     if (!axiosError.response) {
-      const detail = axiosError.message && axiosError.message !== 'Network Error' ? ` (${axiosError.message})` : '';
-      return `Erro de conexão. Verifique sua internet.${detail}`;
+      if (axiosError.code === 'ECONNABORTED' || axiosError.code === 'ETIMEDOUT') {
+        return 'O servidor demorou para responder. Tente de novo em instantes.';
+      }
+      return 'Sem conexão. Verifique sua internet e tente de novo.';
     }
 
     // Erro da API

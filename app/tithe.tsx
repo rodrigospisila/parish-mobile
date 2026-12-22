@@ -32,6 +32,9 @@ import { useColors } from '../src/context/ThemeContext';
 import { useAuth } from '../src/context/AuthContext';
 import { usePlanLock } from '../src/context/EntitlementsContext';
 import { PlanLockedScreen } from '../src/components/PlanLockedState';
+import { Button, switchColors } from '../src/components/ui';
+import { getParishById } from '../src/services/churchService';
+import { type ParishContact, hasParishContact, openParishContact } from '../src/config/links';
 import {
   MyTithe,
   TitheIntent,
@@ -247,6 +250,21 @@ function TitheScreen() {
   const contributeY = useRef(0);
   /** Com campanha escolhida, a contribuição é sempre oferta (o backend também força) */
   const effectiveKind: TitheIntentKind = campaignTarget ? 'OFFERING' : kind;
+  // Paróquia sem dízimo pelo app: contato da secretaria, para o fiel não ficar sem caminho
+  const [parishContact, setParishContact] = useState<ParishContact | null>(null);
+  const titheOffParishId = data?.parish && !data.parish.titheEnabled ? data.parish.id : null;
+  useEffect(() => {
+    if (!titheOffParishId) return;
+    let alive = true;
+    getParishById(titheOffParishId)
+      .then((info) => {
+        if (alive) setParishContact({ phone: info?.phone, email: info?.email });
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [titheOffParishId]);
 
   const load = useCallback(async (refresh = false) => {
     if (refresh) setIsRefreshing(true);
@@ -595,6 +613,53 @@ function TitheScreen() {
     };
   }, [pollingId, applyGatewayIntent]);
 
+  // Pix Automático aguardando o banco: a autorização chega pelo provedor. Ao voltar do app do banco
+  // (e, com o QR aberto, a cada ciclo do polling) confere de novo para o selo virar "Ativo" sozinho
+  const awaitingAuthorization = !!authQr || data?.schedule?.status === 'PENDING_AUTHORIZATION';
+  const authQrOpen = !!authQr;
+  const activatedScheduleRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!awaitingAuthorization) return;
+    let cancelled = false;
+    let inFlight = false;
+    const check = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const fresh = await getMySchedule();
+        if (cancelled || !fresh || fresh.status === 'PENDING_AUTHORIZATION') return;
+        if (fresh.status === 'ACTIVE' && activatedScheduleRef.current !== fresh.id) {
+          activatedScheduleRef.current = fresh.id;
+          setAuthQr(null);
+          Alert.alert(
+            'Dízimo automático ativado',
+            `Seu banco confirmou a autorização. Os próximos meses saem sozinhos, todo dia ${fresh.dayOfMonth}.`,
+          );
+        }
+        void load();
+      } catch {
+        // rede instável: confere de novo na próxima volta ao app
+      } finally {
+        inFlight = false;
+      }
+    };
+    const subscription = AppState.addEventListener('change', (next: AppStateStatus) => {
+      if (next === 'active') void check();
+    });
+    const startedAt = Date.now();
+    const timer = authQrOpen
+      ? setInterval(() => {
+          if (Date.now() - startedAt > GATEWAY_POLL_MAX_MS) clearInterval(timer!);
+          else void check();
+        }, GATEWAY_POLL_MS)
+      : null;
+    return () => {
+      cancelled = true;
+      subscription.remove();
+      if (timer) clearInterval(timer);
+    };
+  }, [awaitingAuthorization, authQrOpen, load]);
+
   const handleCancel = (intent: TitheIntent) => {
     const noun = payMethodOf(intent) === 'CARD' ? 'cobrança' : payMethodOf(intent) === 'BOLETO' ? 'boleto' : 'Pix';
     Alert.alert(`Cancelar ${noun === 'cobrança' ? 'esta' : 'este'} ${noun}?`, 'Só cancele se você NÃO fez o pagamento.', [
@@ -736,15 +801,34 @@ function TitheScreen() {
         : current,
     );
 
-  const setReminder = async (day: number | null) => {
+  const saveReminder = async (day: number | null, alsoStopWhatsapp: boolean) => {
     setSavingReminder(true);
     try {
-      applyPreferences(await updateTithePreferences({ reminderDay: day }));
+      applyPreferences(
+        await updateTithePreferences({ reminderDay: day, ...(alsoStopWhatsapp ? { whatsappOptIn: false } : {}) }),
+      );
     } catch (error: any) {
       Alert.alert('Lembrete', error?.message ?? 'Não foi possível salvar.');
     } finally {
       setSavingReminder(false);
     }
+  };
+
+  // O Pix pelo WhatsApp só sai no dia do lembrete: sem lembrete ele pararia em silêncio
+  const setReminder = (day: number | null) => {
+    if (day === null && data?.whatsapp?.optIn) {
+      Alert.alert(
+        'Desligar o lembrete?',
+        'O Pix do mês pelo WhatsApp é enviado no dia do lembrete, então ele também será desligado.',
+        [
+          { text: 'Cancelar', style: 'cancel' },
+          { text: 'Desligar os dois', style: 'destructive', onPress: () => void saveReminder(null, true) },
+        ],
+        { cancelable: true },
+      );
+      return;
+    }
+    void saveReminder(day, false);
   };
 
   /** Pix do mês pelo WhatsApp: ao ligar sem dia de lembrete o backend define o dia 10 — a resposta já vem com ele */
@@ -1008,6 +1092,15 @@ function TitheScreen() {
               Sua paróquia ainda não ativou o dízimo pelo app. Enquanto isso, procure a secretaria — e obrigado por
               querer contribuir. 🙏
             </Text>
+            {parishContact && hasParishContact(parishContact) ? (
+              <Button
+                label="Falar com a secretaria"
+                icon="phone"
+                variant="secondary"
+                onPress={() => openParishContact(parishContact)}
+                style={{ marginTop: 14 }}
+              />
+            ) : null}
           </View>
         ) : (
           <>
@@ -1031,7 +1124,13 @@ function TitheScreen() {
               <Text style={styles.sectionTitle}>Contribuir agora</Text>
               {campaignTarget ? (
                 <>
-                  <TouchableOpacity style={styles.targetChip} onPress={() => setCampaignTarget(null)} hitSlop={6}>
+                  <TouchableOpacity
+                    style={styles.targetChip}
+                    onPress={() => setCampaignTarget(null)}
+                    hitSlop={6}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Para: ${campaignTarget.name}. Tocar para voltar ao dízimo`}
+                  >
                     <Text style={styles.targetChipText} numberOfLines={1}>
                       Para: {campaignTarget.name}
                     </Text>
@@ -1049,6 +1148,8 @@ function TitheScreen() {
                       key={option}
                       style={[styles.kindChip, kind === option && styles.kindChipOn]}
                       onPress={() => setKind(option)}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: kind === option }}
                     >
                       <Text style={[styles.kindChipText, kind === option && styles.kindChipTextOn]}>
                         {option === 'TITHE' ? 'Dízimo' : 'Oferta avulsa'}
@@ -1066,6 +1167,8 @@ function TitheScreen() {
                         key={m}
                         style={[styles.monthChip, (referenceMonth ?? data.currentMonth) === m && styles.kindChipOn]}
                         onPress={() => setReferenceMonth(m)}
+                        accessibilityRole="radio"
+                        accessibilityState={{ checked: (referenceMonth ?? data.currentMonth) === m }}
                       >
                         <Text style={[styles.kindChipText, (referenceMonth ?? data.currentMonth) === m && styles.kindChipTextOn]}>
                           {monthLabel(m, true)}
@@ -1076,7 +1179,12 @@ function TitheScreen() {
                   </ScrollView>
                 </>
               ) : showAnonymous ? (
-                <TouchableOpacity style={styles.anonRow} onPress={() => setAnonymous(!anonymous)}>
+                <TouchableOpacity
+                  style={styles.anonRow}
+                  onPress={() => setAnonymous(!anonymous)}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: anonymous }}
+                >
                   <FontAwesome5
                     name={anonymous ? 'check-square' : 'square'}
                     size={18}
@@ -1091,6 +1199,8 @@ function TitheScreen() {
                     key={preset}
                     style={[styles.preset, parseAmount(amountText) === preset && styles.presetOn]}
                     onPress={() => setAmountText(String(preset))}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: parseAmount(amountText) === preset }}
                   >
                     <Text style={[styles.presetText, parseAmount(amountText) === preset && styles.presetTextOn]}>
                       {money(preset)}
@@ -1119,6 +1229,8 @@ function TitheScreen() {
                         key={method}
                         style={[styles.kindChip, payMethod === method && styles.kindChipOn]}
                         onPress={() => setPayMethod(method)}
+                        accessibilityRole="radio"
+                        accessibilityState={{ checked: payMethod === method }}
                       >
                         <Text style={[styles.kindChipText, payMethod === method && styles.kindChipTextOn]}>
                           {PAYMENT_METHOD_LABELS[method]}
@@ -1169,7 +1281,8 @@ function TitheScreen() {
               )}
               {data.gateway?.needsEmail && (
                 <Text style={styles.notice}>
-                  Cadastre um e-mail no seu perfil para ter confirmação automática — a secretaria faz isso para você.
+                  Peça à secretaria para cadastrar seu e-mail — é o que libera a confirmação automática. O contato
+                  da secretaria fica no Perfil.
                 </Text>
               )}
               {donationUrl ? (
@@ -1359,7 +1472,8 @@ function TitheScreen() {
                   value={data.reminderDay !== null}
                   disabled={savingReminder || savingWhatsapp}
                   onValueChange={(on) => void setReminder(on ? 10 : null)}
-                  trackColor={{ true: colors.primary }}
+                  {...switchColors(colors)}
+                  accessibilityLabel="Lembrete mensal"
                 />
               </View>
               {data.reminderDay !== null && (
@@ -1370,6 +1484,8 @@ function TitheScreen() {
                       style={[styles.kindChip, data.reminderDay === day && styles.kindChipOn]}
                       disabled={savingReminder || savingWhatsapp}
                       onPress={() => void setReminder(day)}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: data.reminderDay === day, disabled: savingReminder || savingWhatsapp }}
                     >
                       <Text style={[styles.kindChipText, data.reminderDay === day && styles.kindChipTextOn]}>dia {day}</Text>
                     </TouchableOpacity>
@@ -1390,13 +1506,14 @@ function TitheScreen() {
                       value={data.whatsapp.optIn}
                       disabled={savingReminder || savingWhatsapp}
                       onValueChange={(on) => void setWhatsappOptIn(on)}
-                      trackColor={{ true: colors.primary }}
+                      {...switchColors(colors)}
+                      accessibilityLabel="Receber o Pix do mês pelo WhatsApp"
                     />
                   </View>
                 ) : (
                   <View style={styles.whatsappRow}>
                     <Text style={[styles.hint, { flex: 1 }]}>
-                      📲 Cadastre um celular no seu perfil (a secretaria faz isso) para receber pelo WhatsApp.
+                      Para receber o Pix pelo WhatsApp, peça à secretaria para cadastrar seu celular com DDD.
                     </Text>
                   </View>
                 )
@@ -1804,17 +1921,33 @@ function TitheScreen() {
             <Text style={styles.label}>Dia do mês</Text>
             <View style={styles.kindRow}>
               {REMINDER_DAYS.map((day) => (
-                <TouchableOpacity key={day} style={[styles.kindChip, scheduleDay === day && styles.kindChipOn]} onPress={() => setScheduleDay(day)}>
+                <TouchableOpacity
+                  key={day}
+                  style={[styles.kindChip, scheduleDay === day && styles.kindChipOn]}
+                  onPress={() => setScheduleDay(day)}
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: scheduleDay === day }}
+                >
                   <Text style={[styles.kindChipText, scheduleDay === day && styles.kindChipTextOn]}>dia {day}</Text>
                 </TouchableOpacity>
               ))}
             </View>
             <Text style={styles.label}>Como</Text>
             <View style={styles.kindRow}>
-              <TouchableOpacity style={[styles.kindChip, scheduleMode === 'PIX_AUTOMATIC' && styles.kindChipOn]} onPress={() => setScheduleMode('PIX_AUTOMATIC')}>
+              <TouchableOpacity
+                style={[styles.kindChip, scheduleMode === 'PIX_AUTOMATIC' && styles.kindChipOn]}
+                onPress={() => setScheduleMode('PIX_AUTOMATIC')}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: scheduleMode === 'PIX_AUTOMATIC' }}
+              >
                 <Text style={[styles.kindChipText, scheduleMode === 'PIX_AUTOMATIC' && styles.kindChipTextOn]}>Pix Automático (débito)</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={[styles.kindChip, scheduleMode === 'PIX_SUBSCRIPTION' && styles.kindChipOn]} onPress={() => setScheduleMode('PIX_SUBSCRIPTION')}>
+              <TouchableOpacity
+                style={[styles.kindChip, scheduleMode === 'PIX_SUBSCRIPTION' && styles.kindChipOn]}
+                onPress={() => setScheduleMode('PIX_SUBSCRIPTION')}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: scheduleMode === 'PIX_SUBSCRIPTION' }}
+              >
                 <Text style={[styles.kindChipText, scheduleMode === 'PIX_SUBSCRIPTION' && styles.kindChipTextOn]}>Pix mensal para eu pagar</Text>
               </TouchableOpacity>
             </View>
@@ -1973,7 +2106,7 @@ function TitheScreen() {
             </Text>
             <Text style={styles.hint}>
               Conte onde e quando pagou ({contestCopy.details}). A tesouraria confere de novo. Se preferir, fale com a
-              secretaria pelo Perfil.
+              secretaria (o contato fica no Perfil).
             </Text>
             <TextInput
               style={styles.contestInput}
@@ -2034,12 +2167,29 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
     rowGap: { flexDirection: 'row', gap: 8, marginTop: 4 },
     kindRow: { flexDirection: 'row', gap: 8, flexWrap: 'wrap' },
-    kindChip: { borderWidth: 1, borderColor: colors.border, borderRadius: 999, paddingHorizontal: 12, paddingVertical: 6 },
-    monthChip: { borderWidth: 1, borderColor: colors.border, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 6 },
+    // Alvo de toque de 44 pt (chips de escolha única: tipo, mês, meio, dia)
+    kindChip: {
+      borderWidth: 1,
+      borderColor: colors.inputBorder,
+      borderRadius: 999,
+      paddingHorizontal: 14,
+      paddingVertical: 8,
+      minHeight: 44,
+      justifyContent: 'center',
+    },
+    monthChip: {
+      borderWidth: 1,
+      borderColor: colors.inputBorder,
+      borderRadius: 999,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      minHeight: 44,
+      justifyContent: 'center',
+    },
     kindChipOn: { borderColor: colors.primary, backgroundColor: colors.primary + '18' },
     kindChipText: { fontSize: 12.5, fontWeight: '600', color: colors.textSecondary },
     kindChipTextOn: { color: colors.primary },
-    anonRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4 },
+    anonRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4, minHeight: 44 },
     anonText: { flex: 1, fontSize: 13, color: colors.text },
     // Opção do WhatsApp dentro do card do lembrete: um filete a separa do bloco dos dias
     whatsappRow: {
@@ -2056,7 +2206,17 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     inviteBlock: { borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 10, marginTop: 2, gap: 8 },
     // flexBasis + wrap: campanhas podem sugerir mais de 4 valores — quebra a linha em vez de espremer
     presetRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-    preset: { flexGrow: 1, flexBasis: 70, borderWidth: 1, borderColor: colors.border, borderRadius: 10, paddingVertical: 8, alignItems: 'center' },
+    preset: {
+      flexGrow: 1,
+      flexBasis: 70,
+      borderWidth: 1,
+      borderColor: colors.inputBorder,
+      borderRadius: 10,
+      paddingVertical: 8,
+      minHeight: 44,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
     presetOn: { borderColor: colors.primary, backgroundColor: colors.primary + '18' },
     presetText: { fontSize: 13, fontWeight: '700', color: colors.textSecondary },
     presetTextOn: { color: colors.primary },
@@ -2072,7 +2232,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     amountPrefix: { fontSize: 18, fontWeight: '800', color: colors.textSecondary, marginRight: 6 },
     amountInput: { flex: 1, fontSize: 22, fontWeight: '800', color: colors.text, paddingVertical: 10 },
     primaryBtn: { backgroundColor: colors.primary, borderRadius: 12, paddingVertical: 12, alignItems: 'center', marginTop: 4 },
-    primaryBtnText: { color: '#fff', fontWeight: '800', fontSize: 15 },
+    primaryBtnText: { color: colors.onPrimary, fontWeight: '800', fontSize: 15 },
     secondaryBtn: { borderWidth: 1.5, borderColor: colors.success, borderRadius: 12, paddingVertical: 11, alignItems: 'center', marginTop: 10 },
     secondaryBtnText: { color: colors.success, fontWeight: '800', fontSize: 14.5 },
     secondaryBtnSm: { borderWidth: 1, borderColor: colors.primary, borderRadius: 10, paddingVertical: 9, paddingHorizontal: 12, alignItems: 'center' },
@@ -2091,21 +2251,21 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     intentMeta: { fontSize: 12, color: colors.textSecondary, marginTop: 2 },
     statusRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
     intentMethod: { fontSize: 11, fontWeight: '700', color: colors.textTertiary },
-    providerHint: { fontSize: 11, fontWeight: '700', color: '#b45309', textAlign: 'right', maxWidth: 170 },
+    providerHint: { fontSize: 11, fontWeight: '700', color: colors.warning, textAlign: 'right', maxWidth: 170 },
     badge: { fontSize: 11, fontWeight: '800', borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3, overflow: 'hidden' },
     badge_CREATED: { backgroundColor: colors.border, color: colors.textSecondary },
-    badge_DECLARED: { backgroundColor: '#fdf3e4', color: '#b45309' },
-    badge_CONFIRMED: { backgroundColor: '#eaf7ef', color: '#15803d' },
-    badge_CANCELLED: { backgroundColor: '#fdecec', color: '#b91c1c' },
-    sbadge_PENDING_AUTHORIZATION: { backgroundColor: '#fdf3e4', color: '#b45309' },
-    sbadge_ACTIVE: { backgroundColor: '#eaf7ef', color: '#15803d' },
+    badge_DECLARED: { backgroundColor: colors.warning + '1F', color: colors.warning },
+    badge_CONFIRMED: { backgroundColor: colors.success + '1F', color: colors.success },
+    badge_CANCELLED: { backgroundColor: colors.error + '1F', color: colors.error },
+    sbadge_PENDING_AUTHORIZATION: { backgroundColor: colors.warning + '1F', color: colors.warning },
+    sbadge_ACTIVE: { backgroundColor: colors.success + '1F', color: colors.success },
     sbadge_PAUSED: { backgroundColor: colors.border, color: colors.textSecondary },
-    sbadge_CANCELLED: { backgroundColor: '#fdecec', color: '#b91c1c' },
-    sbadge_FAILED: { backgroundColor: '#fdecec', color: '#b91c1c' },
+    sbadge_CANCELLED: { backgroundColor: colors.error + '1F', color: colors.error },
+    sbadge_FAILED: { backgroundColor: colors.error + '1F', color: colors.error },
     link: { fontSize: 12.5, fontWeight: '700', color: colors.primary, marginTop: 2 },
     notice: { fontSize: 12.5, fontWeight: '600', color: colors.textSecondary, lineHeight: 18, marginTop: 2 },
-    expiredHint: { fontSize: 12.5, fontWeight: '700', color: '#b91c1c' },
-    expiredText: { textAlign: 'center', fontSize: 13, color: '#b91c1c', marginTop: 12, fontWeight: '700' },
+    expiredHint: { fontSize: 12.5, fontWeight: '700', color: colors.error },
+    expiredText: { textAlign: 'center', fontSize: 13, color: colors.error, marginTop: 12, fontWeight: '700' },
     btnDisabled: { opacity: 0.45 },
     overlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', padding: 18 },
     sheet: { backgroundColor: colors.card, borderRadius: 18, padding: 18, maxHeight: '92%' },
@@ -2117,7 +2277,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     qr: { width: 230, height: 230, alignSelf: 'center', backgroundColor: '#fff', borderRadius: 12 },
     codeLabel: { fontSize: 11.5, fontWeight: '700', color: colors.textTertiary, marginTop: 12, textTransform: 'uppercase' },
     code: { fontSize: 11, color: colors.text, backgroundColor: colors.surface, borderRadius: 8, padding: 8, marginTop: 4 },
-    declared: { textAlign: 'center', fontSize: 13, color: '#b45309', marginTop: 12, fontWeight: '600' },
+    declared: { textAlign: 'center', fontSize: 13, color: colors.warning, marginTop: 12, fontWeight: '600' },
     cancelLink: { textAlign: 'center', fontSize: 12.5, color: colors.textTertiary, marginTop: 12, textDecorationLine: 'underline' },
     closeBtn: { alignItems: 'center', paddingVertical: 10, marginTop: 6 },
     closeBtnText: { color: colors.textSecondary, fontWeight: '700' },
@@ -2141,15 +2301,15 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     campaignName: { flex: 1, fontSize: 14.5, fontWeight: '800', color: colors.text },
     tag: { fontSize: 10.5, fontWeight: '800', borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3, overflow: 'hidden', textTransform: 'uppercase' },
     tagCampaign: { backgroundColor: colors.primary + '18', color: colors.primary },
-    tagFund: { backgroundColor: '#eaf7ef', color: '#15803d' },
+    tagFund: { backgroundColor: colors.success + '1F', color: colors.success },
     progressTrack: { height: 8, borderRadius: 999, backgroundColor: colors.border, overflow: 'hidden', marginTop: 2 },
     progressFill: { height: '100%', borderRadius: 999, backgroundColor: colors.success },
     campaignRaised: { fontSize: 13, fontWeight: '700', color: colors.text },
-    campaignMine: { fontSize: 12.5, fontWeight: '700', color: '#15803d' },
+    campaignMine: { fontSize: 12.5, fontWeight: '700', color: colors.success },
     campaignPledge: { fontSize: 12.5, fontWeight: '600', color: colors.textSecondary },
     campaignActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 2 },
     primaryBtnSm: { backgroundColor: colors.primary, borderRadius: 10, paddingVertical: 9, paddingHorizontal: 14, alignItems: 'center', justifyContent: 'center' },
-    primaryBtnSmText: { color: '#fff', fontWeight: '800', fontSize: 13 },
+    primaryBtnSmText: { color: colors.onPrimary, fontWeight: '800', fontSize: 13 },
     intentCampaign: { fontSize: 12, fontWeight: '600', color: colors.primary, marginTop: 2 },
     pledgeInput: {
       borderWidth: 1,

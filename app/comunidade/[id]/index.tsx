@@ -14,11 +14,24 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { FontAwesome5 } from '@expo/vector-icons';
-import { format } from 'date-fns';
+import axios from 'axios';
 import { useColors } from '../../../src/context/ThemeContext';
 import { useAuth } from '../../../src/context/AuthContext';
+import { useCommunity } from '../../../src/context/CommunityContext';
+import { useNotifications } from '../../../src/context/NotificationContext';
 import type { ThemeColors } from '../../../src/constants/Colors';
-import { CommunitySchedule, PublicCommunity, getPublicCommunity } from '../../../src/services/publicMapService';
+import {
+  CommunitySchedule,
+  PublicCommunity,
+  getPublicCommunity,
+} from '../../../src/services/publicMapService';
+import { setPendingCommunity } from '../../../src/utils/pendingCommunity';
+import {
+  addFavoriteMassSchedule,
+  getFavoriteMassSchedules,
+  removeFavoriteMassSchedule,
+} from '../../../src/services/massScheduleService';
+import { CachedDataNotice, ErrorState, IconButton } from '../../../src/components/ui';
 import { cachedFetch } from '../../../src/utils/offlineCache';
 import { useFocusedInterval } from '../../../src/hooks/useFocusedInterval';
 import { descreverRecorrencia, ehMensal } from '../../../src/utils/recorrencia';
@@ -32,7 +45,7 @@ import {
 } from '../../../src/components/map/format';
 import { aoVivo, intervalo } from '../../../src/utils/aoVivo';
 import { chaveDaquiA, diaMes, juntarLista, motivoCurto, suspensoesDe } from '../../../src/utils/suspensoes';
-import { openDirectionsTo } from '../../../src/components/map/directions';
+import { openDirectionsTo, openDirectionsToAddress } from '../../../src/components/map/directions';
 import { claimParishUrl } from '../../../src/config/links';
 import { track, useTrackScreen } from '../../../src/services/analytics';
 
@@ -46,6 +59,9 @@ const typeRank = (t: string) => {
   const i = TYPE_ORDER.indexOf(t);
   return i === -1 ? TYPE_ORDER.length : i;
 };
+
+/** Horário com estrela: 36 pt visíveis + folga = alvo de 44 pt */
+const HIT_SLOP_CHIP = { top: 4, bottom: 4, left: 2, right: 2 };
 
 const withScheme = (url: string) => (/^https?:\/\//i.test(url) ? url : `https://${url}`);
 const phoneDigits = (p: string) => p.replace(/[^\d+]/g, '');
@@ -115,7 +131,9 @@ function linhaSuspensas(s: CommunitySchedule, now: Date = new Date()): string | 
 export default function CommunityPublicScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const colors = useColors();
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, user } = useAuth();
+  const { links } = useCommunity();
+  const { rescheduleEventNotifications } = useNotifications();
   const router = useRouter();
   const styles = useMemo(() => createStyles(colors), [colors]);
   // Telemetria: a visita à página pública conta para ESTA comunidade
@@ -123,8 +141,9 @@ export default function CommunityPublicScreen() {
 
   const [data, setData] = useState<PublicCommunity | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [cachedAt, setCachedAt] = useState<number | null>(null);
+  const [error, setError] = useState<{ error: unknown } | null>(null);
+  // Página mostrada é a cópia salva (sem internet / servidor fora): quando e por quê
+  const [cache, setCache] = useState<{ cachedAt: number; error: unknown } | null>(null);
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -133,13 +152,52 @@ export default function CommunityPublicScreen() {
     try {
       const res = await cachedFetch(`community-public:${id}`, () => getPublicCommunity(String(id)));
       setData(res.data);
-      setCachedAt(res.fromCache ? res.cachedAt ?? null : null);
-    } catch (e: any) {
-      setError(e?.message || 'Não foi possível carregar a comunidade.');
+      setCache(res.fromCache ? { cachedAt: res.cachedAt ?? Date.now(), error: res.error } : null);
+    } catch (e) {
+      setError({ error: e });
     } finally {
       setLoading(false);
     }
   }, [id]);
+
+  // Lembretes: horários desta comunidade que a pessoa marcou (estrela). O
+  // favorito é da conta (servidor) e agenda o aviso antes de cada horário.
+  const [favoriteIds, setFavoriteIds] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setFavoriteIds(new Set());
+      return;
+    }
+    let alive = true;
+    getFavoriteMassSchedules()
+      .then((list) => {
+        if (alive) setFavoriteIds(new Set(list.map((schedule) => schedule.id)));
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [isAuthenticated, user?.id]);
+
+  const toggleReminder = async (scheduleId: string) => {
+    const wasFavorite = favoriteIds.has(scheduleId);
+    const apply = (favorite: boolean) =>
+      setFavoriteIds((prev) => {
+        const next = new Set(prev);
+        if (favorite) next.add(scheduleId);
+        else next.delete(scheduleId);
+        return next;
+      });
+    apply(!wasFavorite);
+    try {
+      if (wasFavorite) await removeFavoriteMassSchedule(scheduleId);
+      else await addFavoriteMassSchedule(scheduleId);
+      await rescheduleEventNotifications().catch(() => undefined);
+    } catch (e: any) {
+      apply(wasFavorite);
+      Alert.alert('Lembrete', e?.message || 'Não foi possível atualizar o lembrete. Tente de novo.');
+    }
+  };
 
   useEffect(() => {
     load();
@@ -157,7 +215,7 @@ export default function CommunityPublicScreen() {
       .then((fresh) => {
         if (seq !== refreshSeq.current || !fresh || fresh.id !== communityId) return;
         setData(fresh);
-        setCachedAt(null);
+        setCache(null);
       })
       .catch(() => undefined);
   }, 60_000);
@@ -184,7 +242,28 @@ export default function CommunityPublicScreen() {
     Linking.openURL(`tel:${phoneDigits(phone)}`).catch(() => Alert.alert('Ligar', `Telefone: ${phone}`));
   };
   const onRoute = () => {
-    if (data && hasCoords) openDirectionsTo(data.latitude as number, data.longitude as number, data.name);
+    if (!data || !hasCoords) return;
+    const openPin = () => openDirectionsTo(data.latitude as number, data.longitude as number, data.name);
+    if (!data.approximate) {
+      openPin();
+      return;
+    }
+    // Pino aproximado (centro da cidade/localidade): a rota pelo pino leva para
+    // longe da igreja. Pelo endereço, quando há rua, o app de mapas acerta mais.
+    const street = data.address?.trim();
+    const fullAddress = [street, data.city, data.state].filter(Boolean).join(', ');
+    Alert.alert(
+      'Localização aproximada',
+      street
+        ? 'O pino desta igreja é aproximado e pode estar longe dela. É melhor traçar a rota pelo endereço.'
+        : 'O pino desta igreja é aproximado e pode estar a quilômetros dela. Confira o endereço com a paróquia antes de ir.',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        ...(street ? [{ text: 'Ir pelo endereço', onPress: () => openDirectionsToAddress(fullAddress) }] : []),
+        { text: street ? 'Usar o pino' : 'Abrir assim mesmo', onPress: openPin },
+      ],
+      { cancelable: true },
+    );
   };
   const onSite = () => {
     if (!website) return;
@@ -203,8 +282,9 @@ export default function CommunityPublicScreen() {
       data.name,
       data.parish?.name && data.parish.name !== data.name ? data.parish.name : null,
       addressLine || null,
-      // Link do OpenStreetMap (Google Maps nunca é link nem fonte — contrato)
-      hasCoords
+      // Link do OpenStreetMap (Google Maps nunca é link nem fonte — contrato).
+      // Pino aproximado fica de fora: levaria quem recebe para longe da igreja.
+      hasCoords && !data.approximate
         ? `https://www.openstreetmap.org/?mlat=${data.latitude}&mlon=${data.longitude}#map=18/${data.latitude}/${data.longitude}`
         : null,
     ].filter(Boolean);
@@ -219,13 +299,39 @@ export default function CommunityPublicScreen() {
     return `${p.name}${feast}`;
   };
 
-  const renderAction = (icon: string, label: string, onPress: () => void, enabled: boolean) => (
+  // "Participo desta comunidade": quem achou a igreja no mapa não precisa achá-la
+  // de novo na lista Diocese → Paróquia → Comunidade
+  const alreadyMember =
+    !!data && (user?.communityId === data.id || links.some((link) => link.communityId === data.id));
+  const onJoin = async () => {
+    if (!data) return;
+    if (!isAuthenticated) {
+      // o assistente de comunidade (select-community) lê e já abre nela; o
+      // cadastro começa pela confirmação do celular
+      await setPendingCommunity(data.id);
+      router.push('/(auth)/phone-verify' as never);
+      return;
+    }
+    if (!user?.communityId) {
+      // volta ao assistente que já estava aberto (veio por "Procurar no mapa")
+      await setPendingCommunity(data.id);
+      router.dismissTo('/select-community' as never);
+      return;
+    }
+    router.push({ pathname: '/link-community', params: { communityId: data.id } } as never);
+  };
+
+  const renderAction = (icon: string, label: string, onPress: () => void, enabled: boolean, hint?: string) => (
     <TouchableOpacity
       style={[styles.action, !enabled && { opacity: 0.4 }]}
       onPress={onPress}
       disabled={!enabled}
       activeOpacity={0.8}
+      hitSlop={{ top: 4, bottom: 4 }}
+      accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityHint={hint}
+      accessibilityState={{ disabled: !enabled }}
     >
       <View style={styles.actionIcon}>
         <FontAwesome5 name={icon as never} size={16} color={colors.primary} />
@@ -234,24 +340,42 @@ export default function CommunityPublicScreen() {
     </TouchableOpacity>
   );
 
+  /** Horário tocável com estrela (logado): liga/desliga o lembrete antes da celebração */
+  const reminderChip = (s: CommunitySchedule, when: string) => {
+    const on = favoriteIds.has(s.id);
+    return (
+      <TouchableOpacity
+        key={`fav-${s.id}`}
+        style={[styles.timeChip, on && styles.timeChipOn]}
+        onPress={() => void toggleReminder(s.id)}
+        activeOpacity={0.8}
+        hitSlop={HIT_SLOP_CHIP}
+        accessibilityRole="button"
+        accessibilityState={{ selected: on }}
+        accessibilityLabel={`${typeLabel(s.type, s.typeLabel)}, ${when} às ${intervalo(s.time, s.endTime)}`}
+        accessibilityHint={on ? 'Desliga o lembrete deste horário' : 'Liga um lembrete antes deste horário'}
+      >
+        <FontAwesome5 name="star" size={12} solid={on} color={on ? colors.primary : colors.textSecondary} />
+        <Text style={styles.times}>{intervalo(s.time, s.endTime)}</Text>
+      </TouchableOpacity>
+    );
+  };
+
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
       <View style={styles.header}>
-        <TouchableOpacity style={styles.headerBtn} onPress={goBack} hitSlop={10} accessibilityLabel="Voltar">
-          <FontAwesome5 name="arrow-left" size={17} color={colors.text} />
-        </TouchableOpacity>
-        <Text style={styles.headerTitle} numberOfLines={1}>
+        <IconButton icon="arrow-left" label="Voltar" onPress={goBack} iconSize={17} />
+        <Text style={styles.headerTitle} numberOfLines={1} accessibilityRole="header">
           Comunidade
         </Text>
-        <TouchableOpacity
-          style={styles.headerBtn}
+        <IconButton
+          icon="share-alt"
+          label="Compartilhar"
           onPress={onShare}
-          hitSlop={10}
           disabled={!data}
-          accessibilityLabel="Compartilhar"
-        >
-          <FontAwesome5 name="share-alt" size={16} color={data ? colors.text : colors.textTertiary} />
-        </TouchableOpacity>
+          iconSize={16}
+          color={data ? colors.text : colors.textTertiary}
+        />
       </View>
 
       {loading && !data ? (
@@ -259,23 +383,19 @@ export default function CommunityPublicScreen() {
           <ActivityIndicator size="large" color={colors.primary} />
         </View>
       ) : error && !data ? (
-        <View style={styles.center}>
-          <FontAwesome5 name="church" size={40} color={colors.textTertiary} />
-          <Text style={styles.centerText}>{error}</Text>
-          <TouchableOpacity style={styles.retryBtn} onPress={load}>
-            <Text style={styles.retryText}>Tentar novamente</Text>
-          </TouchableOpacity>
-        </View>
+        <ErrorState
+          error={error.error}
+          {...(axios.isAxiosError(error.error) && error.error.response?.status === 404
+            ? { title: 'Comunidade não encontrada', message: 'Ela pode ter saído do mapa. Volte e procure de novo.' }
+            : {})}
+          onRetry={load}
+          retrying={loading}
+        />
       ) : data ? (
         <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
-          {!!cachedAt && (
-            <View style={styles.offline}>
-              <FontAwesome5 name="wifi" size={11} color={colors.warning} />
-              <Text style={styles.offlineText}>
-                Sem conexão — dados salvos em {format(new Date(cachedAt), 'dd/MM HH:mm')}
-              </Text>
-            </View>
-          )}
+          {cache ? (
+            <CachedDataNotice cachedAt={cache.cachedAt} error={cache.error} onRetry={load} style={{ marginBottom: 12 }} />
+          ) : null}
 
           {/* CABEÇALHO */}
           <View style={styles.hero}>
@@ -283,7 +403,7 @@ export default function CommunityPublicScreen() {
               <Image source={{ uri: data.logoUrl }} style={styles.logo} resizeMode="cover" />
             ) : (
               <View style={[styles.logo, styles.logoFallback]}>
-                <FontAwesome5 name="church" size={28} color="#fff" />
+                <FontAwesome5 name="church" size={28} color={colors.onPrimary} />
               </View>
             )}
             <Text style={styles.name}>{data.name}</Text>
@@ -303,16 +423,52 @@ export default function CommunityPublicScreen() {
           {/* AÇÕES */}
           <View style={styles.actions}>
             {renderAction('phone-alt', 'Ligar', onCall, !!phone)}
-            {renderAction('directions', 'Rota', onRoute, hasCoords)}
+            {renderAction(
+              'directions',
+              'Rota',
+              onRoute,
+              hasCoords,
+              data.approximate ? 'A localização desta igreja é aproximada' : undefined,
+            )}
             {renderAction('globe', 'Site', onSite, !!website)}
             {renderAction('share-alt', 'Compartilhar', onShare, true)}
           </View>
+          {hasCoords && data.approximate ? (
+            <View style={[styles.geoBadge, styles.geoBadgeActions, { backgroundColor: colors.goldSoft }]}>
+              <FontAwesome5 name="exclamation-triangle" size={11} color={colors.warning} />
+              <Text style={[styles.geoText, { color: colors.text }]}>
+                Localização aproximada — confira o endereço antes de ir.
+              </Text>
+            </View>
+          ) : null}
           {!!phone && (
-            <TouchableOpacity onPress={onCall} style={styles.phoneRow} activeOpacity={0.7}>
+            <TouchableOpacity
+              onPress={onCall}
+              style={styles.phoneRow}
+              activeOpacity={0.7}
+              accessibilityRole="button"
+              accessibilityLabel={`Ligar para ${phone}`}
+            >
               <FontAwesome5 name="phone-alt" size={12} color={colors.textSecondary} />
               <Text style={styles.phoneText} selectable>
                 {phone}
               </Text>
+            </TouchableOpacity>
+          )}
+
+          {/* PARTICIPO DESTA COMUNIDADE (vínculo de fé, aberto a qualquer comunidade) */}
+          {!alreadyMember && (
+            <TouchableOpacity
+              style={styles.joinBtn}
+              onPress={onJoin}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+              accessibilityHint={
+                isAuthenticated ? 'Vincula sua conta a esta comunidade' : 'Abre o cadastro no Parish'
+              }
+            >
+              <FontAwesome5 name="hand-holding-heart" size={15} color={colors.onPrimary} />
+              <Text style={styles.joinText}>Participo desta comunidade</Text>
             </TouchableOpacity>
           )}
 
@@ -366,7 +522,14 @@ export default function CommunityPublicScreen() {
 
           {/* HORÁRIOS DA SEMANA */}
           <View style={styles.section}>
-            <Text style={styles.sectionTitle}>Horários</Text>
+            <Text style={styles.sectionTitle} accessibilityRole="header">
+              Horários
+            </Text>
+            {isAuthenticated && (data.schedules?.length ?? 0) > 0 && (
+              <Text style={styles.reminderHint}>
+                Toque na estrela de um horário para receber um lembrete antes dele.
+              </Text>
+            )}
             {avisos.length > 0 && (
               <View style={styles.alertBox} accessibilityRole="alert">
                 <FontAwesome5 name="exclamation-circle" size={16} color={colors.error} style={{ marginTop: 2 }} />
@@ -390,9 +553,15 @@ export default function CommunityPublicScreen() {
                       <View key={t.type} style={styles.typeRow}>
                         <Text style={styles.typeName}>{typeLabel(t.type, t.items[0]?.typeLabel)}</Text>
                         <View style={{ flex: 1 }}>
-                          <Text style={styles.times}>
-                            {t.items.map((s) => intervalo(s.time, s.endTime)).join('  ·  ')}
-                          </Text>
+                          {isAuthenticated ? (
+                            <View style={styles.timeChips}>
+                              {t.items.map((s) => reminderChip(s, DAY_NAMES[g.day].toLowerCase()))}
+                            </View>
+                          ) : (
+                            <Text style={styles.times}>
+                              {t.items.map((s) => intervalo(s.time, s.endTime)).join('  ·  ')}
+                            </Text>
+                          )}
                           {t.items.filter((s) => aoVivo(s)).map((s) => (
                             <View key={`live-${s.id}`} style={[styles.liveBadge, styles.liveBadgeLine]}>
                               <Text style={styles.liveBadgeText}>
@@ -429,9 +598,16 @@ export default function CommunityPublicScreen() {
                       <View key={s.id} style={styles.typeRow}>
                         <Text style={styles.typeName}>{typeLabel(s.type, s.typeLabel)}</Text>
                         <View style={{ flex: 1 }}>
-                          <Text style={styles.times}>
-                            {descreverRecorrencia(s)}, {intervalo(s.time, s.endTime)}
-                          </Text>
+                          {isAuthenticated ? (
+                            <View style={styles.timeChips}>
+                              <Text style={styles.times}>{descreverRecorrencia(s)}</Text>
+                              {reminderChip(s, descreverRecorrencia(s).toLowerCase())}
+                            </View>
+                          ) : (
+                            <Text style={styles.times}>
+                              {descreverRecorrencia(s)}, {intervalo(s.time, s.endTime)}
+                            </Text>
+                          )}
                           {aoVivo(s) && (
                             <View style={[styles.liveBadge, styles.liveBadgeLine]}>
                               <Text style={styles.liveBadgeText}>Acontecendo agora</Text>
@@ -516,6 +692,7 @@ export default function CommunityPublicScreen() {
             style={styles.suggestBtn}
             onPress={() => router.push(`/comunidade/${data.id}/sugerir` as never)}
             activeOpacity={0.85}
+            accessibilityRole="button"
           >
             <FontAwesome5 name="edit" size={14} color={colors.primary} />
             <Text style={styles.suggestText}>Sugerir correção</Text>
@@ -543,23 +720,9 @@ function createStyles(colors: ThemeColors) {
       borderBottomColor: colors.border,
       backgroundColor: colors.surface,
     },
-    headerBtn: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
     headerTitle: { flex: 1, textAlign: 'center', fontSize: 17, fontWeight: '800', color: colors.text },
     center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 32, gap: 12 },
-    centerText: { fontSize: 14, color: colors.textSecondary, textAlign: 'center' },
-    retryBtn: { paddingHorizontal: 18, paddingVertical: 10, borderRadius: 10, backgroundColor: colors.primary },
-    retryText: { color: '#fff', fontWeight: '700' },
     content: { padding: 16, paddingBottom: 40 },
-    offline: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-      padding: 10,
-      borderRadius: 10,
-      backgroundColor: colors.highlightLight,
-      marginBottom: 12,
-    },
-    offlineText: { fontSize: 12.5, color: colors.textSecondary, fontWeight: '600' },
     hero: { alignItems: 'center', paddingVertical: 8 },
     logo: { width: 76, height: 76, borderRadius: 38, marginBottom: 12, backgroundColor: colors.card },
     logoFallback: { backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center' },
@@ -590,7 +753,8 @@ function createStyles(colors: ThemeColors) {
       borderColor: colors.borderLight,
     },
     sectionTitle: { fontSize: 15, fontWeight: '800', color: colors.text, marginBottom: 10 },
-    muted: { fontSize: 13.5, color: colors.textTertiary, fontStyle: 'italic' },
+    muted: { fontSize: 13.5, color: colors.textSecondary, fontStyle: 'italic' },
+    reminderHint: { fontSize: 13, color: colors.textSecondary, marginTop: -4, marginBottom: 10, lineHeight: 18 },
     nextItem: { paddingVertical: 4 },
     nextRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
     offText: { color: colors.textTertiary, textDecorationLine: 'line-through', fontWeight: '600' },
@@ -636,7 +800,20 @@ function createStyles(colors: ThemeColors) {
     typeRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10, paddingVertical: 2 },
     typeName: { width: 86, fontSize: 13, color: colors.textSecondary, fontWeight: '700' },
     times: { fontSize: 14, color: colors.text, fontWeight: '600' },
-    note: { fontSize: 12, color: colors.textTertiary, marginTop: 1 },
+    // Horários com estrela (logado): quebram linha com fonte grande
+    timeChips: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+    timeChip: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      minHeight: 36,
+      paddingHorizontal: 10,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: colors.inputBorder,
+    },
+    timeChipOn: { borderColor: colors.primary, backgroundColor: colors.primary + '14' },
+    note: { fontSize: 12.5, color: colors.textSecondary, marginTop: 1 },
     address: { fontSize: 14, color: colors.text, lineHeight: 20 },
     geoBadge: {
       flexDirection: 'row',
@@ -648,6 +825,19 @@ function createStyles(colors: ThemeColors) {
       borderRadius: 10,
     },
     geoText: { flex: 1, fontSize: 12.5, fontWeight: '700' },
+    geoBadgeActions: { marginTop: 14 },
+    joinBtn: {
+      marginTop: 16,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 8,
+      minHeight: 48,
+      paddingHorizontal: 16,
+      borderRadius: 12,
+      backgroundColor: colors.primary,
+    },
+    joinText: { fontSize: 15, fontWeight: '800', color: colors.onPrimary },
     infoLine: { fontSize: 14, color: colors.text, marginBottom: 4 },
     infoLabel: { fontWeight: '700', color: colors.textSecondary },
     claim: {
@@ -683,6 +873,6 @@ function createStyles(colors: ThemeColors) {
       borderColor: colors.primary,
     },
     suggestText: { fontSize: 15, fontWeight: '800', color: colors.primary },
-    suggestHint: { fontSize: 12.5, color: colors.textTertiary, textAlign: 'center', marginTop: 8 },
+    suggestHint: { fontSize: 12.5, color: colors.textSecondary, textAlign: 'center', marginTop: 8 },
   });
 }

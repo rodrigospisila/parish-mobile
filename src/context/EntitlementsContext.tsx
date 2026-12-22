@@ -81,6 +81,12 @@ export const isParishLevelFeature = (feature: string): boolean =>
 const STALE_MS = 10 * 60 * 1000;
 /** Volta ao app: reconsulta (e expira os bloqueios) se a última passou deste tempo */
 const RECHECK_MIN_MS = 30 * 1000;
+/**
+ * Validade do 403 que a PRÓPRIA tela de um recurso de nível paróquia recebeu
+ * (ex.: o dízimo): enquanto valer, atalhos e banners do recurso somem. Uma
+ * carga bem-sucedida da tela apaga na hora.
+ */
+const PARISH_BLOCK_MS = 6 * 60 * 60 * 1000;
 
 interface EntitlementsContextData {
   entitlements: PlanEntitlements | null;
@@ -90,6 +96,8 @@ interface EntitlementsContextData {
   refresh: () => Promise<void>;
   /** Muda a cada reconsulta: as telas bloqueadas pela própria chamada tentam de novo */
   generation: number;
+  /** usePlanLock: guarda (ou apaga) o 403 da tela de um recurso de nível paróquia */
+  rememberParishLevel: (feature: PaidFeature, blocked: boolean) => void;
 }
 
 const EntitlementsContext = createContext<EntitlementsContextData>({
@@ -97,6 +105,7 @@ const EntitlementsContext = createContext<EntitlementsContextData>({
   isLockedFor: () => false,
   refresh: async () => undefined,
   generation: 0,
+  rememberParishLevel: () => undefined,
 });
 
 /** Cache em memória por usuário+comunidade (sobrevive à troca de tela) */
@@ -116,6 +125,40 @@ export function EntitlementsProvider({ children }: { children: React.ReactNode }
   const keyRef = useRef(cacheKey);
   keyRef.current = cacheKey;
   const lastCheck = useRef(0);
+  /** 403 da própria tela, por recurso de nível paróquia (paróquia da conta): "feature" → quando */
+  const parishKey = user?.id ? `plan-parish-blocks:${user.id}:${user.parishId ?? '-'}` : null;
+  const [parishBlocked, setParishBlocked] = useState<Record<string, number>>({});
+  const parishBlockedRef = useRef(parishBlocked);
+  parishBlockedRef.current = parishBlocked;
+
+  useEffect(() => {
+    setParishBlocked({});
+    if (!parishKey) return;
+    let cancelled = false;
+    void readCache<Record<string, number>>(parishKey).then((stored) => {
+      if (!cancelled && stored?.data) setParishBlocked(stored.data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [parishKey]);
+
+  const rememberParishLevel = useCallback(
+    (feature: PaidFeature, blocked: boolean) => {
+      if (!parishKey) return;
+      const current = parishBlockedRef.current[feature];
+      // Só grava o que muda (a tela chama a cada carga)
+      if (!blocked && current === undefined) return;
+      if (blocked && current !== undefined && Date.now() - current < PARISH_BLOCK_MS) return;
+      const next = { ...parishBlockedRef.current };
+      if (blocked) next[feature] = Date.now();
+      else delete next[feature];
+      parishBlockedRef.current = next;
+      setParishBlocked(next);
+      void writeCache(parishKey, next);
+    },
+    [parishKey],
+  );
 
   const load = useCallback(async (key: string, force = false) => {
     lastCheck.current = Date.now();
@@ -195,8 +238,13 @@ export function EntitlementsProvider({ children }: { children: React.ReactNode }
     () => ({
       entitlements,
       isLockedFor: (feature, communityId) => {
-        // Nível paróquia: nunca esconde antecipadamente (ver PARISH_LEVEL_FEATURES)
-        if (!communityId || isParishLevelFeature(feature)) return false;
+        // Nível paróquia: o /me/entitlements não serve (ver PARISH_LEVEL_FEATURES); só o 403
+        // recente da própria tela do recurso esconde atalhos e banners
+        if (isParishLevelFeature(feature)) {
+          const blockedAt = parishBlocked[feature];
+          return blockedAt !== undefined && Date.now() - blockedAt < PARISH_BLOCK_MS;
+        }
+        if (!communityId) return false;
         const at = serverBlocked.get(blockKey(feature, communityId));
         if (at !== undefined && Date.now() - at < STALE_MS) return true;
         // Sem communityId o /me/entitlements avalia a comunidade principal e os
@@ -205,8 +253,9 @@ export function EntitlementsProvider({ children }: { children: React.ReactNode }
       },
       refresh,
       generation,
+      rememberParishLevel,
     }),
-    [entitlements, serverBlocked, refresh, generation],
+    [entitlements, serverBlocked, parishBlocked, refresh, generation, rememberParishLevel],
   );
 
   return <EntitlementsContext.Provider value={value}>{children}</EntitlementsContext.Provider>;
@@ -237,7 +286,8 @@ export function usePlanLock(
   feature: PaidFeature,
   options: { communityId?: string | null; onRecheck?: () => void } = {},
 ): { locked: boolean; scope: boolean; track: (error: unknown) => boolean } {
-  const { isLockedFor, generation } = useEntitlements();
+  const { isLockedFor, generation, rememberParishLevel } = useEntitlements();
+  const parishLevel = isParishLevelFeature(feature);
   const [ownLocked, setOwnLocked] = useState<false | 'plan' | 'scope'>(false);
   const ownLockedRef = useRef(ownLocked);
   ownLockedRef.current = ownLocked;
@@ -253,21 +303,27 @@ export function usePlanLock(
     else setOwnLocked(false);
   }, [generation]);
 
-  const track = useCallback((error: unknown) => {
-    if (error == null) {
-      setOwnLocked(false);
-      return false;
-    }
-    if (isPlanScopeError(error)) {
-      setOwnLocked('scope');
+  const track = useCallback(
+    (error: unknown) => {
+      if (error == null) {
+        setOwnLocked(false);
+        if (parishLevel) rememberParishLevel(feature, false);
+        return false;
+      }
+      if (isPlanScopeError(error)) {
+        setOwnLocked('scope');
+        return true;
+      }
+      if (!isPlanRequiredError(error)) return false;
+      setOwnLocked('plan');
+      if (parishLevel) rememberParishLevel(feature, true);
       return true;
-    }
-    if (!isPlanRequiredError(error)) return false;
-    setOwnLocked('plan');
-    return true;
-  }, []);
+    },
+    [feature, parishLevel, rememberParishLevel],
+  );
 
-  const lockedByCommunity = isLockedFor(feature, options.communityId);
+  // Nível paróquia: a própria tela sempre tenta (o 403 guardado só esconde atalhos e banners)
+  const lockedByCommunity = parishLevel ? false : isLockedFor(feature, options.communityId);
   return {
     locked: ownLocked !== false || lockedByCommunity,
     scope: ownLocked === 'scope' && !lockedByCommunity,

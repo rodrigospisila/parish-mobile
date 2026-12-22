@@ -5,8 +5,8 @@ import {
   StyleSheet,
   ScrollView,
   TouchableOpacity,
-  ActivityIndicator,
   RefreshControl,
+  Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Stack, useRouter } from 'expo-router';
@@ -16,6 +16,7 @@ import { useColors } from '../src/context/ThemeContext';
 import { useCommunity } from '../src/context/CommunityContext';
 import { usePlanLock } from '../src/context/EntitlementsContext';
 import { PlanLockedScreen } from '../src/components/PlanLockedState';
+import { CachedDataNotice, EmptyState, ErrorState, LoadingState, Notice } from '../src/components/ui';
 import {
   ClergyMessage,
   getClergyMessages,
@@ -33,6 +34,10 @@ export default function ClergyMessagesScreen() {
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  // Lista salva de antes (sem internet ou servidor fora): a tela avisa a data
+  const [cachedAt, setCachedAt] = useState<number | null>(null);
+  const [cacheError, setCacheError] = useState<unknown>(null);
   // Palavra Pastoral fora do plano da comunidade: estado calmo, não lista vazia
   const reloadOnRecheck = React.useRef<() => void>(() => undefined);
   const { locked: planLocked, scope: planScope, track: trackPlan } = usePlanLock('clergy-messages', {
@@ -44,12 +49,20 @@ export default function ClergyMessagesScreen() {
     async (refresh = false) => {
       if (refresh) setIsRefreshing(true);
       try {
-        const { messages: items } = await getClergyMessages(50, activeCommunityId);
+        const {
+          messages: items,
+          fromCache,
+          cachedAt: savedAt,
+          error: cacheReason,
+        } = await getClergyMessages(50, activeCommunityId);
         setMessages(items);
+        setCachedAt(fromCache && savedAt ? savedAt : null);
+        setCacheError(fromCache ? cacheReason ?? null : null);
+        setLoadError(null);
         trackPlan(null);
       } catch (error) {
         if (trackPlan(error)) setMessages([]);
-        else console.error('Erro ao carregar a Palavra Pastoral:', error);
+        else setLoadError(error);
       } finally {
         setIsLoading(false);
         setIsRefreshing(false);
@@ -74,7 +87,9 @@ export default function ClergyMessagesScreen() {
         <TouchableOpacity accessibilityRole="button" accessibilityLabel="Voltar" style={styles.headerBtn} onPress={() => router.back()} hitSlop={10}>
           <FontAwesome5 name="arrow-left" size={17} color={colors.text} />
         </TouchableOpacity>
-        <Text style={styles.headerTitle}>📜 Palavra Pastoral</Text>
+        <Text style={styles.headerTitle} accessibilityRole="header">
+          Palavra Pastoral
+        </Text>
         <View style={styles.headerBtn} />
       </View>
 
@@ -83,23 +98,41 @@ export default function ClergyMessagesScreen() {
         refreshControl={<RefreshControl refreshing={isRefreshing} onRefresh={() => load(true)} />}
         showsVerticalScrollIndicator={false}
       >
+        {cachedAt ? (
+          <CachedDataNotice cachedAt={cachedAt} error={cacheError ?? undefined} onRetry={() => void load(true)} />
+        ) : null}
+        {loadError && messages.length > 0 ? (
+          <Notice
+            tone="warning"
+            message="Não foi possível atualizar a Palavra Pastoral agora."
+            actionLabel="Tentar de novo"
+            onAction={() => void load(true)}
+          />
+        ) : null}
         {isLoading ? (
-          <ActivityIndicator size="large" color={colors.primary} style={{ marginTop: 40 }} />
+          <LoadingState compact label="Carregando a Palavra Pastoral…" />
+        ) : loadError && messages.length === 0 ? (
+          <ErrorState
+            compact
+            error={loadError}
+            title="Não foi possível carregar a Palavra Pastoral"
+            onRetry={() => void load(true)}
+            retrying={isRefreshing}
+          />
         ) : messages.length === 0 ? (
-          <View style={styles.empty}>
-            <FontAwesome5 name="scroll" size={26} color={colors.textTertiary} />
-            <Text style={styles.emptyText}>Nenhuma mensagem por aqui ainda.</Text>
-          </View>
+          <EmptyState
+            compact
+            icon="scroll"
+            title="Nenhuma mensagem por aqui ainda"
+            message="Quando o pároco ou a coordenação publicar uma mensagem, ela aparece aqui."
+          />
         ) : (
           messages.map((message) => {
-            const expanded = expandedId === message.id;
-            return (
-              <TouchableOpacity
-                key={message.id}
-                style={styles.card}
-                activeOpacity={0.85}
-                onPress={() => setExpandedId(expanded ? null : message.id)}
-              >
+            const hasBody = !!message.body?.trim();
+            // Mensagem só em vídeo não tem o que expandir: o cartão mostra tudo
+            const expanded = !hasBody || expandedId === message.id;
+            const header = (
+              <>
                 <View style={styles.cardTop}>
                   <Text style={styles.cardTitle} numberOfLines={expanded ? undefined : 1}>
                     {message.title}
@@ -115,11 +148,39 @@ export default function ClergyMessagesScreen() {
                 <Text style={styles.cardMeta} numberOfLines={1}>
                   {message.senderLabel || 'Palavra Pastoral'} · {getAudienceLabel(message)}
                 </Text>
-                <Text style={styles.cardBody} numberOfLines={expanded ? undefined : 3}>
-                  {message.body ?? ''}
-                </Text>
-                <Text style={styles.cardToggle}>{expanded ? '▲ Recolher' : '▼ Ler completa'}</Text>
-              </TouchableOpacity>
+              </>
+            );
+            return (
+              <View key={message.id} style={styles.card}>
+                {hasBody ? (
+                  <TouchableOpacity
+                    style={styles.cardMain}
+                    activeOpacity={0.85}
+                    onPress={() => setExpandedId(expanded ? null : message.id)}
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded }}
+                  >
+                    {header}
+                    <Text style={styles.cardBody} numberOfLines={expanded ? undefined : 3}>
+                      {message.body}
+                    </Text>
+                    <Text style={styles.cardToggle}>{expanded ? 'Recolher' : 'Ler completa'}</Text>
+                  </TouchableOpacity>
+                ) : (
+                  <View style={styles.cardMain}>{header}</View>
+                )}
+                {message.videoUrl ? (
+                  <TouchableOpacity
+                    style={styles.videoButton}
+                    onPress={() => Linking.openURL(message.videoUrl!).catch(() => undefined)}
+                    accessibilityRole="link"
+                    accessibilityLabel={`Assistir vídeo: ${message.title}`}
+                  >
+                    <FontAwesome5 name="play-circle" size={15} color={colors.primary} />
+                    <Text style={styles.videoText}>Assistir vídeo</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
             );
           })
         )}
@@ -144,8 +205,6 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     headerBtn: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
     headerTitle: { fontSize: 17, fontWeight: '800', color: colors.text },
     scroll: { padding: 16, paddingBottom: 40, gap: 10 },
-    empty: { alignItems: 'center', gap: 12, marginTop: 48, paddingHorizontal: 24 },
-    emptyText: { fontSize: 14, color: colors.textSecondary, textAlign: 'center' },
     card: {
       backgroundColor: colors.card,
       borderRadius: 14,
@@ -154,6 +213,16 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       padding: 14,
       gap: 4,
     },
+    cardMain: { gap: 4 },
+    videoButton: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      alignSelf: 'flex-start',
+      gap: 8,
+      minHeight: 44,
+      paddingRight: 8,
+    },
+    videoText: { fontSize: 14, fontWeight: '700', color: colors.primary },
     cardTop: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 },
     cardTitle: { flex: 1, fontSize: 15.5, fontWeight: '700', color: colors.text },
     cardDate: { fontSize: 12, color: colors.textTertiary, fontWeight: '600' },

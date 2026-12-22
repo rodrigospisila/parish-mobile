@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Alert } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Alert, AccessibilityInfo } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import PickerInput from './PickerInput';
+import { Button, Checkbox, MIN_TOUCH } from './ui';
 import {
   TerritoryCommunity,
   TerritoryDiocese,
@@ -15,7 +16,10 @@ import { useAuth } from '../context/AuthContext';
 import { useColors } from '../context/ThemeContext';
 
 interface Props {
-  /** Exige o aceite LGPD (usado no onboarding). No fluxo de troca, o usuário já consentiu. */
+  /**
+   * Exige o aceite LGPD (usado no onboarding). Sem ele o consentimento não é
+   * enviado: a troca de comunidade não pode gravar um aceite que a pessoa não deu.
+   */
   requireConsent?: boolean;
   submitLabel: string;
   /** Valores iniciais (pré-seleção no fluxo de troca). */
@@ -57,6 +61,9 @@ const CommunitySelector: React.FC<Props> = ({
   // Pré-seleção (troca de comunidade): resolve diocese/paróquia da comunidade atual
   const [ancestorsResolved, setAncestorsResolved] = useState(!initialCommunityId);
   const [submitting, setSubmitting] = useState(false);
+  /** O que falta para salvar, mostrado junto do botão (o botão fica sempre ativo) */
+  const [formError, setFormError] = useState('');
+  const [consentMissing, setConsentMissing] = useState(false);
 
   // Só a resposta da ÚLTIMA requisição de cada nível vale (trocas rápidas)
   const parishSeq = useRef(0);
@@ -105,6 +112,8 @@ const CommunitySelector: React.FC<Props> = ({
       const data = await listCommunities(forParishId, forDioceseId);
       if (seq !== communitySeq.current) return;
       setCommunities(data);
+      // Paróquia com uma comunidade só: já fica escolhida
+      if (data.length === 1) setCommunityId((current) => current ?? data[0].id);
       setCommunitiesState('ready');
     } catch (e) {
       if (seq !== communitySeq.current) return;
@@ -147,37 +156,44 @@ const CommunitySelector: React.FC<Props> = ({
     <View style={styles.errorBox}>
       <Ionicons name="cloud-offline-outline" size={18} color={colors.error} />
       <Text style={styles.errorText}>{message}</Text>
-      <TouchableOpacity style={styles.retryButton} onPress={onRetry} activeOpacity={0.8}>
+      <TouchableOpacity style={styles.retryButton} onPress={onRetry} activeOpacity={0.8} accessibilityRole="button">
         <Text style={styles.retryText}>Tentar de novo</Text>
       </TouchableOpacity>
     </View>
   );
 
-  const canSubmit = !!dioceseId && !!parishId && !!communityId && consent;
+  const showFormError = (message: string) => {
+    setFormError(message);
+    AccessibilityInfo.announceForAccessibility(message);
+  };
 
   const handleSave = async () => {
     if (!dioceseId || !parishId || !communityId) {
-      Alert.alert('Atenção', 'Selecione sua Diocese, Paróquia e Comunidade.');
+      showFormError(
+        !dioceseId ? 'Escolha a sua diocese.' : !parishId ? 'Escolha a sua paróquia.' : 'Escolha a sua comunidade.',
+      );
       return;
     }
     if (requireConsent && !consent) {
-      Alert.alert('Consentimento necessário', 'Autorize o tratamento dos seus dados pessoais para continuar.');
+      setConsentMissing(true);
+      showFormError('Marque a autorização do tratamento dos dados para continuar.');
       return;
     }
     if (!user) {
       Alert.alert('Erro', 'Usuário não autenticado.');
       return;
     }
+    setFormError('');
     setSubmitting(true);
     try {
       if (onSubmit) {
         await onSubmit(communityId);
       } else {
-        await updateCommunity(communityId, true);
+        await updateCommunity(communityId, requireConsent ? true : undefined);
       }
       onSaved?.();
     } catch (error: any) {
-      Alert.alert('Erro', error?.message || 'Não foi possível salvar. Tente novamente.');
+      Alert.alert('Não foi possível salvar', error?.message || 'Não foi possível salvar. Tente novamente.');
       setSubmitting(false);
     }
   };
@@ -209,6 +225,7 @@ const CommunitySelector: React.FC<Props> = ({
           setDioceseId(v);
           setParishId(undefined);
           setCommunityId(undefined);
+          setFormError('');
         }}
         items={dioceses.map((d) => ({ label: d.state ? `${d.name} (${d.state})` : d.name, value: d.id }))}
         placeholder="Selecione sua Diocese"
@@ -221,6 +238,7 @@ const CommunitySelector: React.FC<Props> = ({
         onValueChange={(v) => {
           setParishId(v);
           setCommunityId(undefined);
+          setFormError('');
         }}
         items={parishes.map((p) => ({ label: p.city ? `${p.name} — ${p.city}` : p.name, value: p.id }))}
         placeholder={parishesState === 'loading' ? 'Carregando paróquias…' : 'Selecione sua Paróquia'}
@@ -229,14 +247,19 @@ const CommunitySelector: React.FC<Props> = ({
       {parishesState === 'error' &&
         renderRetry('Não foi possível carregar as paróquias desta diocese.', () => loadParishes(dioceseId))}
       {parishesState === 'ready' && parishes.length === 0 && (
-        <Text style={styles.hint}>Nenhuma paróquia cadastrada nesta diocese.</Text>
+        <Text style={styles.hint}>
+          Nenhuma paróquia cadastrada nesta diocese. Confira se escolheu a diocese certa.
+        </Text>
       )}
 
       <PickerInput
         label="Comunidade"
         icon="people"
         selectedValue={communityId || ''}
-        onValueChange={setCommunityId}
+        onValueChange={(v) => {
+          setCommunityId(v);
+          setFormError('');
+        }}
         items={communities.map((c) => ({ label: c.name, value: c.id }))}
         placeholder={communitiesState === 'loading' ? 'Carregando comunidades…' : 'Selecione sua Comunidade'}
         disabled={!parishId || communitiesState !== 'ready' || communities.length === 0}
@@ -246,35 +269,36 @@ const CommunitySelector: React.FC<Props> = ({
           loadCommunities(parishId, dioceseId),
         )}
       {communitiesState === 'ready' && communities.length === 0 && (
-        <Text style={styles.hint}>Nenhuma comunidade cadastrada nesta paróquia.</Text>
+        <Text style={styles.hint}>
+          Nenhuma comunidade cadastrada nesta paróquia. Se a sua não aparece, fale com a secretaria da paróquia.
+        </Text>
       )}
 
       {requireConsent && (
-        <TouchableOpacity style={styles.consentRow} onPress={() => setConsent((v) => !v)} activeOpacity={0.8}>
-          <View style={[styles.checkbox, consent && styles.checkboxChecked]}>
-            {consent && <Ionicons name="checkmark" size={15} color="#fff" />}
-          </View>
-          <Text style={styles.consentText}>
-            Autorizo o tratamento dos meus dados pessoais para fins de gestão paroquial (LGPD).
-          </Text>
-        </TouchableOpacity>
+        <Checkbox
+          checked={consent}
+          onChange={(checked) => {
+            setConsent(checked);
+            if (checked) {
+              setConsentMissing(false);
+              setFormError('');
+            }
+          }}
+          invalid={consentMissing}
+          label="Autorizo o tratamento dos meus dados pessoais para fins de gestão paroquial (LGPD)."
+          style={styles.consent}
+        />
       )}
 
-      <TouchableOpacity
-        style={[styles.button, !canSubmit && styles.buttonDisabled]}
-        onPress={handleSave}
-        disabled={submitting || !canSubmit}
-        activeOpacity={0.85}
-      >
-        {submitting ? (
-          <ActivityIndicator color="#fff" />
-        ) : (
-          <>
-            <Text style={styles.buttonText}>{submitLabel}</Text>
-            <Ionicons name="arrow-forward" size={18} color="#fff" />
-          </>
-        )}
-      </TouchableOpacity>
+      {!!formError && (
+        <View style={styles.formError} accessibilityLiveRegion="polite">
+          <Ionicons name="alert-circle" size={18} color={colors.error} />
+          <Text style={styles.formErrorText}>{formError}</Text>
+        </View>
+      )}
+
+      {/* Sempre ativo: ao tocar, diz o que falta (só bloqueia durante o envio) */}
+      <Button label={submitLabel} busyLabel="Salvando…" onPress={handleSave} loading={submitting} style={styles.button} />
     </View>
   );
 };
@@ -310,43 +334,27 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     errorText: { flex: 1, minWidth: 160, fontSize: 13, color: colors.text, lineHeight: 18 },
     retryButton: {
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
       paddingHorizontal: 14,
       paddingVertical: 8,
       borderRadius: 10,
       backgroundColor: colors.primary,
     },
-    retryText: { color: '#fff', fontSize: 13, fontWeight: '700' },
+    retryText: { color: colors.onPrimary, fontSize: 14, fontWeight: '700' },
     hint: { fontSize: 13, color: colors.textSecondary, marginTop: -4, marginBottom: 12 },
-    consentRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 12, marginTop: 6, marginBottom: 4 },
-    checkbox: {
-      width: 24,
-      height: 24,
-      borderRadius: 7,
-      borderWidth: 2,
-      borderColor: colors.border,
-      alignItems: 'center',
-      justifyContent: 'center',
-      marginTop: 1,
-    },
-    checkboxChecked: { backgroundColor: colors.primary, borderColor: colors.primary },
-    consentText: { flex: 1, fontSize: 13, color: colors.textSecondary, lineHeight: 19 },
-    button: {
+    consent: { marginTop: 6, marginBottom: 4 },
+    formError: {
       flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
+      alignItems: 'flex-start',
       gap: 8,
-      backgroundColor: colors.primary,
-      borderRadius: 14,
-      paddingVertical: 16,
-      marginTop: 18,
-      shadowColor: colors.primary,
-      shadowOffset: { width: 0, height: 4 },
-      shadowOpacity: 0.3,
-      shadowRadius: 8,
-      elevation: 4,
+      marginTop: 12,
+      padding: 12,
+      borderRadius: 12,
+      backgroundColor: colors.error + '1F',
     },
-    buttonDisabled: { backgroundColor: colors.disabled, shadowOpacity: 0, elevation: 0 },
-    buttonText: { color: '#fff', fontSize: 16, fontWeight: '700' },
+    formErrorText: { flex: 1, fontSize: 14, color: colors.error, lineHeight: 20, fontWeight: '600' },
+    button: { marginTop: 18, borderRadius: 14 },
   });
 
 export default CommunitySelector;

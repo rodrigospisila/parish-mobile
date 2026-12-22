@@ -30,6 +30,8 @@ export default function PhoneVerifyScreen() {
   const [errorMessage, showError, clearError] = useAnnouncedError();
   // Número já cadastrado: oferece entrar em vez de criar outra conta
   const [alreadyRegistered, setAlreadyRegistered] = useState(false);
+  // Limite de SMS (429): o último código recebido ainda vale — deixa ir digitá-lo
+  const [canUseLastCode, setCanUseLastCode] = useState(false);
 
   const rawDigits = phone.replace(/\D/g, '');
   const isValid = rawDigits.length === 11;
@@ -41,6 +43,7 @@ export default function PhoneVerifyScreen() {
   const handleSend = async () => {
     if (!isValid) {
       setAlreadyRegistered(false);
+      setCanUseLastCode(false);
       showError(
         rawDigits.length === 0
           ? 'Digite o número do seu celular com DDD.'
@@ -51,12 +54,14 @@ export default function PhoneVerifyScreen() {
     Keyboard.dismiss();
     clearError();
     setAlreadyRegistered(false);
+    setCanUseLastCode(false);
     setLoading(true);
     try {
       await authService.sendOtp(rawDigits);
       router.push({ pathname: '/(auth)/otp-verify', params: { phone: rawDigits } });
     } catch (error: any) {
       setAlreadyRegistered(error?.status === 409);
+      setCanUseLastCode(error?.status === 429);
       showError(authErrorMessage(error, 'Não foi possível enviar o código. Tente novamente.'));
     } finally {
       setLoading(false);
@@ -82,6 +87,14 @@ export default function PhoneVerifyScreen() {
           {alreadyRegistered && (
             <AuthLink label="Entrar na minha conta" onPress={goToLogin} style={styles.errorAction} />
           )}
+          {canUseLastCode && (
+            <AuthLink
+              label="Já tenho o código"
+              accessibilityRole="button"
+              onPress={() => router.push({ pathname: '/(auth)/otp-verify', params: { phone: rawDigits } })}
+              style={styles.errorAction}
+            />
+          )}
         </AuthErrorBox>
 
         <AuthField
@@ -99,6 +112,7 @@ export default function PhoneVerifyScreen() {
           onChangeText={(v) => {
             setPhone(formatPhone(v));
             if (errorMessage) clearError();
+            setCanUseLastCode(false);
           }}
           editable={!loading}
           maxLength={15}

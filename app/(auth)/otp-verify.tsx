@@ -18,6 +18,8 @@ import {
 
 const CODE_LENGTH = 6;
 const RESEND_COOLDOWN = 60;
+/** O comprovante do celular vale 30 min no servidor; reaproveita com folga */
+const VERIFIED_TOKEN_REUSE_MS = 25 * 60_000;
 
 function maskPhone(digits: string): string {
   if (digits.length !== 11) return digits;
@@ -50,6 +52,9 @@ export default function OtpVerifyScreen() {
   // Código já enviado automaticamente — evita reenviar o mesmo código se a
   // tela voltar a ficar ativa (ex.: voltando do cadastro)
   const autoSubmittedCode = useRef('');
+  // O servidor apaga o código ao conferir: quem volta do passo 3 e confirma o
+  // mesmo código segue com o comprovante já recebido, sem nova conferência
+  const verified = useRef<{ code: string; token: string; at: number } | null>(null);
 
   // Countdown timer
   useEffect(() => {
@@ -102,9 +107,15 @@ export default function OtpVerifyScreen() {
     Keyboard.dismiss();
     clearError();
     setNotice('');
+    const previous = verified.current;
+    if (previous && previous.code === code && Date.now() - previous.at < VERIFIED_TOKEN_REUSE_MS) {
+      router.push({ pathname: '/(auth)/register', params: { phone, verifiedPhoneToken: previous.token } });
+      return;
+    }
     setLoading(true);
     try {
       const verifiedPhoneToken = await authService.verifyOtp(phone, code);
+      verified.current = { code, token: verifiedPhoneToken, at: Date.now() };
       router.push({
         pathname: '/(auth)/register',
         params: { phone, verifiedPhoneToken },
@@ -134,6 +145,7 @@ export default function OtpVerifyScreen() {
       setCooldown(RESEND_COOLDOWN);
       setDigits(Array(CODE_LENGTH).fill(''));
       autoSubmittedCode.current = '';
+      verified.current = null;
       setNotice(`Enviamos um novo código para ${maskPhone(phone)}.`);
       inputRefs.current[0]?.focus();
     } catch (error: any) {

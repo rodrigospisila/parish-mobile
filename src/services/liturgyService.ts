@@ -1,4 +1,6 @@
-import api, { getErrorMessage } from '../config/api';
+// USE_MOCK de config/api: só vale em desenvolvimento (nunca num build/OTA de produção)
+import api, { USE_MOCK, getErrorMessage } from '../config/api';
+import { readCache, writeCache } from '../utils/offlineCache';
 
 export interface LiturgyReading {
   title: string;
@@ -15,8 +17,6 @@ export interface LiturgyData {
   secondReading?: LiturgyReading;
   gospel?: LiturgyReading;
 }
-
-const USE_MOCK = process.env.EXPO_PUBLIC_USE_MOCK === 'true';
 
 const buildMockLiturgy = (date: string): LiturgyData => ({
   date,
@@ -51,6 +51,34 @@ export const getTodayLiturgy = async (): Promise<LiturgyData> => {
     return response.data;
   } catch (error) {
     throw new Error(getErrorMessage(error));
+  }
+};
+
+const TODAY_CACHE_KEY = 'liturgy:today';
+
+/**
+ * Liturgia de hoje com cópia no aparelho (uma só, a do último dia carregado).
+ * `dayKey` é o dia LOCAL do pedido (aaaa-mm-dd): a cópia só vale se for desse
+ * mesmo dia — leitura de ontem nunca aparece como a de hoje. Na falha sem cópia
+ * do dia, relança o erro original (a tela escolhe o texto).
+ */
+export const getTodayLiturgyWithCache = async (
+  dayKey: string,
+): Promise<{ data: LiturgyData; fromCache: boolean; cachedAt?: number; error?: unknown }> => {
+  if (USE_MOCK) {
+    return { data: buildMockLiturgy(dayKey), fromCache: false };
+  }
+
+  try {
+    const response = await api.get<LiturgyData>('/liturgy/today');
+    await writeCache(TODAY_CACHE_KEY, { day: dayKey, data: response.data });
+    return { data: response.data, fromCache: false };
+  } catch (error) {
+    const cached = await readCache<{ day: string; data: LiturgyData }>(TODAY_CACHE_KEY);
+    if (cached && cached.data.day === dayKey) {
+      return { data: cached.data.data, fromCache: true, cachedAt: cached.cachedAt, error };
+    }
+    throw error;
   }
 };
 

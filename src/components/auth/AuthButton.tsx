@@ -62,7 +62,7 @@ export function AuthButton({
   }, [loading, slowAfterMs]);
 
   const textStyle = primary ? styles.primaryText : styles.secondaryText;
-  const contentColor = primary ? colors.textInverse : colors.text;
+  const contentColor = primary ? colors.onPrimary : colors.text;
 
   return (
     <TouchableOpacity
@@ -130,7 +130,7 @@ const buttonStyles = (colors: AuthColors, palette: AuthPalette) =>
       gap: 10,
     },
     primaryText: {
-      color: colors.textInverse,
+      color: colors.onPrimary,
       fontSize: 16,
       fontWeight: '700',
     },

@@ -11,13 +11,13 @@ import {
   TextInput,
   Alert,
   Pressable,
+  KeyboardAvoidingView,
+  Platform,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { FontAwesome5 } from '@expo/vector-icons';
-import * as ImagePicker from 'expo-image-picker';
-import * as DocumentPicker from 'expo-document-picker';
 import { useColors } from '../../src/context/ThemeContext';
 import { useEntitlements, usePlanLock } from '../../src/context/EntitlementsContext';
 import { PlanLockedScreen } from '../../src/components/PlanLockedState';
@@ -49,8 +49,11 @@ import {
   getClassSentNotices,
   SentNotice,
   shareClassRoster,
+  pickUploadAsset,
+  UploadSource,
 } from '../../src/services/catechesisService';
 import { holidayLabel, isoToBr, maskBrDate, parseBrDate } from '../../src/utils/holidays';
+import { ChoiceSheet, ErrorState, Notice } from '../../src/components/ui';
 
 const WEEKDAYS = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
 
@@ -109,6 +112,8 @@ export default function CatechesisClassScreen() {
   const [sessions, setSessions] = useState<CatechesisSessionSummary[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  /** Falha de rede/servidor na última carga: sem ela a tela mostraria zeros e "nenhum encontro" */
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   // Novo encontro (data digitada em dd/mm/aaaa)
   const [showNewSession, setShowNewSession] = useState(false);
@@ -262,9 +267,10 @@ export default function CatechesisClassScreen() {
         ]);
         setReport(reportData);
         setSessions(sessionsData);
+        setLoadError(null);
         trackPlan(null);
       } catch (error) {
-        if (!trackPlan(error)) console.error('Erro ao carregar a turma:', error);
+        if (!trackPlan(error)) setLoadError(error);
       } finally {
         setIsLoading(false);
         setIsRefreshing(false);
@@ -424,6 +430,8 @@ export default function CatechesisClassScreen() {
       style={styles.sessionCard}
       activeOpacity={0.85}
       onPress={() => void openAttendance(session.id)}
+      accessibilityRole="button"
+      accessibilityHint="Abre a chamada deste encontro"
     >
       <View style={{ flex: 1 }}>
         <Text style={styles.sessionDate}>
@@ -473,52 +481,51 @@ export default function CatechesisClassScreen() {
     }
   };
 
+  /** Atestado: matrícula cuja falta recebe o arquivo (abre a escolha da origem) */
+  const [certFor, setCertFor] = useState<string | null>(null);
+
   /** Anexa o atestado à falta (grava na hora — a falta vira justificada). */
-  const handleAttachCertificate = (enrollmentId: string) => {
+  const attachCertificate = async (enrollmentId: string, source: UploadSource) => {
     if (!attendance) return;
     const sessionId = attendance.sessionId;
-    const send = async (asset: { uri: string; mimeType?: string | null; fileName?: string | null }) => {
-      try {
-        await attachAbsenceCertificate(sessionId, enrollmentId, asset);
-        setCertAttached((prev) => ({ ...prev, [enrollmentId]: true }));
-        setMarks((prev) => ({ ...prev, [enrollmentId]: 'justified' }));
-        Alert.alert('Atestado anexado ✓', 'A falta ficou registrada como justificada.');
-      } catch (error: any) {
-        Alert.alert('Não anexado', error?.message ?? 'Tente novamente.');
-      }
-    };
-    Alert.alert('Anexar atestado', 'De onde vem o arquivo?', [
-      {
-        text: 'Tirar foto',
-        onPress: async () => {
-          const perm = await ImagePicker.requestCameraPermissionsAsync();
-          if (!perm.granted) return;
-          const picked = await ImagePicker.launchCameraAsync({ quality: 0.7 });
-          const asset = picked.assets?.[0];
-          if (asset) void send({ uri: asset.uri, mimeType: asset.mimeType, fileName: asset.fileName ?? 'atestado.jpg' });
-        },
-      },
-      {
-        text: 'Galeria',
-        onPress: async () => {
-          const picked = await ImagePicker.launchImageLibraryAsync({ quality: 0.7 });
-          const asset = picked.assets?.[0];
-          if (asset) void send({ uri: asset.uri, mimeType: asset.mimeType, fileName: asset.fileName ?? 'atestado.jpg' });
-        },
-      },
-      {
-        text: 'Arquivo (PDF)',
-        onPress: async () => {
-          const picked = await DocumentPicker.getDocumentAsync({
-            type: ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'],
-            copyToCacheDirectory: true,
-          });
-          const asset = picked.assets?.[0];
-          if (asset) void send({ uri: asset.uri, mimeType: asset.mimeType, fileName: asset.name });
-        },
-      },
-      { text: 'Cancelar', style: 'cancel' },
-    ]);
+    const asset = await pickUploadAsset(source, 'atestado');
+    if (!asset) return;
+    try {
+      await attachAbsenceCertificate(sessionId, enrollmentId, asset);
+      setCertAttached((prev) => ({ ...prev, [enrollmentId]: true }));
+      setMarks((prev) => ({ ...prev, [enrollmentId]: 'justified' }));
+      // Já gravado no servidor: não conta como marcação por salvar
+      setInitialMarks((prev) => ({ ...prev, [enrollmentId]: 'justified' }));
+      Alert.alert('Atestado anexado', 'A falta ficou registrada como justificada.');
+    } catch (error: any) {
+      Alert.alert('Não anexado', error?.message ?? 'Tente novamente.');
+    }
+  };
+
+  /** Marcações feitas na chamada aberta e ainda não salvas */
+  const attendanceDirty =
+    !!attendance &&
+    attendance.students.some(
+      (student) => (marks[student.enrollmentId] ?? null) !== (initialMarks[student.enrollmentId] ?? null),
+    );
+  /** Encontro com data depois de hoje: a chamada ainda não aconteceu */
+  const attendanceIsFuture = !!attendance && new Date(attendance.date).toISOString().slice(0, 10) > todayIso();
+
+  /** Fechar a chamada (X ou voltar do Android) sem perder marcações por engano */
+  const closeAttendance = () => {
+    if (!attendanceDirty) {
+      setAttendance(null);
+      return;
+    }
+    Alert.alert(
+      'Descartar a chamada não salva?',
+      'As marcações feitas agora ainda não foram salvas.',
+      [
+        { text: 'Continuar marcando', style: 'cancel' },
+        { text: 'Descartar', style: 'destructive', onPress: () => setAttendance(null) },
+      ],
+      { cancelable: true },
+    );
   };
 
   // ===== Ferramentas da turma =====
@@ -748,6 +755,20 @@ export default function CatechesisClassScreen() {
       Alert.alert('Chamada vazia', 'Toque nos nomes para marcar presente, atrasado ou ausente.');
       return;
     }
+    if (attendanceIsFuture) {
+      const sessionDay = dateLabel(attendance.date);
+      const proceed = await new Promise<boolean>((resolve) => {
+        Alert.alert(
+          'Este encontro ainda não aconteceu',
+          `O encontro é em ${sessionDay}. Salvar a chamada agora mesmo assim?`,
+          [
+            { text: 'Cancelar', style: 'cancel', onPress: () => resolve(false) },
+            { text: 'Salvar mesmo assim', onPress: () => resolve(true) },
+          ],
+        );
+      });
+      if (!proceed) return;
+    }
     // Sair de "falta justificada" apaga o atestado anexado — confirmar antes
     const losesCertificate = attendance.students.some(
       (student) => certAttached[student.enrollmentId] && marks[student.enrollmentId] !== 'justified',
@@ -821,8 +842,26 @@ export default function CatechesisClassScreen() {
       >
         {isLoading ? (
           <ActivityIndicator size="large" color={colors.primary} style={{ marginTop: 40 }} />
+        ) : loadError && !report ? (
+          <ErrorState
+            error={loadError}
+            title="Não foi possível carregar a turma"
+            message={loadError instanceof Error && loadError.message ? loadError.message : undefined}
+            onRetry={() => void load(true)}
+            retrying={isRefreshing}
+            compact
+          />
         ) : (
           <>
+            {!!loadError && (
+              <Notice
+                tone="warning"
+                message="Não foi possível atualizar a turma agora — o que aparece abaixo pode estar desatualizado."
+                actionLabel="Tentar de novo"
+                onAction={() => void load(true)}
+                style={{ marginBottom: 12 }}
+              />
+            )}
             {/* KPIs */}
             <View style={styles.kpiRow}>
               <View style={styles.kpi}>
@@ -856,7 +895,7 @@ export default function CatechesisClassScreen() {
             {/* Inscrições aguardando aprovação */}
             {pendingStudents.length > 0 && (
               <>
-                <Text style={[styles.sectionTitle, { marginBottom: 8 }]}>
+                <Text style={[styles.sectionTitle, { marginBottom: 8 }]} accessibilityRole="header">
                   Inscrições aguardando ({pendingStudents.length})
                 </Text>
                 {pendingStudents.map((student) => (
@@ -867,14 +906,17 @@ export default function CatechesisClassScreen() {
                       </Text>
                       {student.pendingDocuments ? (
                         <Text style={styles.studentPending} numberOfLines={1}>
-                          📄 Pendente: {student.pendingDocuments}
+                          Pendente: {student.pendingDocuments}
                         </Text>
                       ) : null}
                     </View>
                     <TouchableOpacity
-                      hitSlop={8}
-                      style={{ marginRight: 10, flexDirection: 'row', alignItems: 'center', gap: 3 }}
+                      style={styles.chatBtn}
                       onPress={() => router.push(`/catechesis/chat/${student.enrollmentId}` as never)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Conversa com a família de ${student.member.fullName}${
+                        student.unreadMessages ? `, ${student.unreadMessages} não lida(s)` : ''
+                      }`}
                     >
                       <FontAwesome5
                         name="comments"
@@ -886,18 +928,22 @@ export default function CatechesisClassScreen() {
                       ) : null}
                     </TouchableOpacity>
                     <TouchableOpacity
-                      style={[styles.decisionBtn, { backgroundColor: colors.success }]}
+                      style={[styles.decisionBtn, { backgroundColor: colors.successFill }]}
                       disabled={decidingId === student.enrollmentId}
                       onPress={() => handleApprove(student.enrollmentId, student.member.fullName)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Aprovar inscrição de ${student.member.fullName}`}
                     >
-                      <FontAwesome5 name="check" size={13} color="#fff" />
+                      <FontAwesome5 name="check" size={14} color={colors.onFill} />
                     </TouchableOpacity>
                     <TouchableOpacity
-                      style={[styles.decisionBtn, { backgroundColor: colors.error ?? '#d9534f' }]}
+                      style={[styles.decisionBtn, { backgroundColor: colors.errorFill }]}
                       disabled={decidingId === student.enrollmentId}
                       onPress={() => handleReject(student.enrollmentId, student.member.fullName)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Recusar inscrição de ${student.member.fullName}`}
                     >
-                      <FontAwesome5 name="times" size={13} color="#fff" />
+                      <FontAwesome5 name="times" size={14} color={colors.onFill} />
                     </TouchableOpacity>
                   </View>
                 ))}
@@ -907,17 +953,18 @@ export default function CatechesisClassScreen() {
 
             {/* Encontros */}
             <View style={styles.sectionHead}>
-              <Text style={styles.sectionTitle}>Encontros</Text>
-              <View style={{ flexDirection: 'row', gap: 8 }}>
+              <Text style={styles.sectionTitle} accessibilityRole="header">Encontros</Text>
+              <View style={styles.headBtns}>
                 <TouchableOpacity
-                  style={[styles.newBtn, { backgroundColor: colors.warning }]}
+                  style={[styles.newBtn, { backgroundColor: colors.warningFill }]}
                   onPress={() => setShowNotify(true)}
+                  accessibilityRole="button"
                 >
-                  <FontAwesome5 name="bullhorn" size={11} color="#fff" />
-                  <Text style={styles.newBtnText}>Avisar famílias</Text>
+                  <FontAwesome5 name="bullhorn" size={11} color={colors.onFill} />
+                  <Text style={[styles.newBtnText, { color: colors.onFill }]}>Avisar famílias</Text>
                 </TouchableOpacity>
-                <TouchableOpacity style={styles.newBtn} onPress={() => setShowNewSession(true)}>
-                  <FontAwesome5 name="plus" size={11} color="#fff" />
+                <TouchableOpacity style={styles.newBtn} onPress={() => setShowNewSession(true)} accessibilityRole="button">
+                  <FontAwesome5 name="plus" size={11} color={colors.onPrimary} />
                   <Text style={styles.newBtnText}>Novo encontro</Text>
                 </TouchableOpacity>
               </View>
@@ -975,8 +1022,13 @@ export default function CatechesisClassScreen() {
                 {[...sessionGroups.upcoming, ...sessionGroups.past].map((session) =>
                   renderSessionCard(session),
                 )}
-                <TouchableOpacity style={styles.showAllBtn} onPress={() => setShowAllSessions(false)}>
-                  <Text style={styles.showAllText}>▲ Mostrar menos</Text>
+                <TouchableOpacity
+                  style={styles.showAllBtn}
+                  onPress={() => setShowAllSessions(false)}
+                  accessibilityRole="button"
+                >
+                  <FontAwesome5 name="chevron-up" size={11} color={colors.textSecondary} />
+                  <Text style={styles.showAllText}>Mostrar menos</Text>
                 </TouchableOpacity>
               </>
             ) : (
@@ -994,10 +1046,13 @@ export default function CatechesisClassScreen() {
                   </>
                 )}
                 {hiddenCount > 0 && (
-                  <TouchableOpacity style={styles.showAllBtn} onPress={() => setShowAllSessions(true)}>
-                    <Text style={styles.showAllText}>
-                      ▼ Ver todos os {sessions.length} encontros
-                    </Text>
+                  <TouchableOpacity
+                    style={styles.showAllBtn}
+                    onPress={() => setShowAllSessions(true)}
+                    accessibilityRole="button"
+                  >
+                    <FontAwesome5 name="chevron-down" size={11} color={colors.textSecondary} />
+                    <Text style={styles.showAllText}>Ver todos os {sessions.length} encontros</Text>
                   </TouchableOpacity>
                 )}
               </>
@@ -1005,18 +1060,19 @@ export default function CatechesisClassScreen() {
 
             {/* Catequizandos */}
             <View style={[styles.sectionHead, { marginTop: 18 }]}>
-              <Text style={styles.sectionTitle}>Catequizandos</Text>
-              <View style={{ flexDirection: 'row', gap: 8 }}>
+              <Text style={styles.sectionTitle} accessibilityRole="header">Catequizandos</Text>
+              <View style={styles.headBtns}>
                 <TouchableOpacity
-                  style={[styles.newBtn, { backgroundColor: colors.warning }]}
+                  style={[styles.newBtn, { backgroundColor: colors.warningFill }]}
                   onPress={() => void openFees()}
+                  accessibilityRole="button"
                 >
-                  <FontAwesome5 name="coins" size={11} color="#fff" />
-                  <Text style={styles.newBtnText}>Taxas</Text>
+                  <FontAwesome5 name="coins" size={11} color={colors.onFill} />
+                  <Text style={[styles.newBtnText, { color: colors.onFill }]}>Taxas</Text>
                 </TouchableOpacity>
                 {activeStudents.length > 0 && (
-                  <TouchableOpacity style={styles.newBtn} onPress={openBatch}>
-                    <FontAwesome5 name="users" size={11} color="#fff" />
+                  <TouchableOpacity style={styles.newBtn} onPress={openBatch} accessibilityRole="button">
+                    <FontAwesome5 name="users" size={11} color={colors.onPrimary} />
                     <Text style={styles.newBtnText}>Parecer em lote</Text>
                   </TouchableOpacity>
                 )}
@@ -1046,16 +1102,16 @@ export default function CatechesisClassScreen() {
                 <View style={{ flex: 1 }}>
                   <Text style={styles.studentName} numberOfLines={1}>
                     {student.member.fullName}
-                    {student.status === 'COMPLETED' ? '  ✅' : ''}
+                    {student.status === 'COMPLETED' ? ' · Concluído' : ''}
                   </Text>
                   {student.pendingDocuments ? (
                     <Text style={styles.studentPending} numberOfLines={1}>
-                      📄 Pendente: {student.pendingDocuments}
+                      Pendente: {student.pendingDocuments}
                     </Text>
                   ) : null}
                   {(student.submittedDocs ?? 0) > 0 ? (
                     <Text style={styles.studentPending} numberOfLines={1}>
-                      📎 {student.submittedDocs} documento(s) aguardando conferência (web)
+                      {student.submittedDocs} documento(s) aguardando conferência (web)
                     </Text>
                   ) : null}
                 </View>
@@ -1086,7 +1142,7 @@ export default function CatechesisClassScreen() {
                   style={[
                     styles.studentRate,
                     student.attendanceRate !== null && student.attendanceRate < 60
-                      ? { color: colors.error ?? '#d9534f' }
+                      ? { color: colors.error }
                       : null,
                   ]}
                 >
@@ -1108,7 +1164,12 @@ export default function CatechesisClassScreen() {
             <Text style={styles.headerTitle}>Gerar agenda</Text>
             <View style={styles.headerBtn} />
           </View>
-          <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+          <ScrollView
+            contentContainerStyle={styles.scroll}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            automaticallyAdjustKeyboardInsets
+          >
             <Text style={styles.subtitle}>
               Cria um encontro em cada{' '}
               {report?.class?.weekday !== null && report?.class?.weekday !== undefined
@@ -1209,7 +1270,12 @@ export default function CatechesisClassScreen() {
             <Text style={styles.headerTitle}>Planejar temas</Text>
             <View style={styles.headerBtn} />
           </View>
-          <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+          <ScrollView
+            contentContainerStyle={styles.scroll}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            automaticallyAdjustKeyboardInsets
+          >
             <Text style={styles.subtitle}>
               {Object.values(topicsDraft).filter((topic) => topic.trim()).length} de {Object.keys(topicsDraft).length}{' '}
               encontros futuros com tema. Só o que você alterar é salvo.
@@ -1288,126 +1354,141 @@ export default function CatechesisClassScreen() {
 
       {/* Novo encontro */}
       <Modal visible={showNewSession} transparent animationType="fade" onRequestClose={() => setShowNewSession(false)}>
-        <Pressable style={styles.modalOverlay} onPress={() => setShowNewSession(false)}>
-          <Pressable style={styles.modalCard} onPress={() => {}}>
-            <Text style={styles.modalTitle}>Novo encontro</Text>
-            <Text style={styles.fieldLabel}>Data (dd/mm/aaaa)</Text>
-            <TextInput
-              style={styles.input}
-              value={newDate}
-              onChangeText={(text) => setNewDate(maskBrDate(text))}
-              placeholder="23/08/2026"
-              placeholderTextColor={colors.textTertiary}
-              keyboardType="number-pad"
-              maxLength={10}
-            />
-            <Text style={styles.fieldLabel}>Tema (opcional)</Text>
-            <TextInput
-              style={styles.input}
-              value={newTopic}
-              onChangeText={setNewTopic}
-              placeholder="Ex.: Parábolas de Jesus"
-              placeholderTextColor={colors.textTertiary}
-            />
-            <TouchableOpacity
-              style={[styles.primaryBtn, creating && { opacity: 0.6 }]}
-              disabled={creating}
-              onPress={() => void handleCreateSession()}
-            >
-              <Text style={styles.primaryBtnText}>
-                {creating ? 'Criando...' : 'Criar e fazer a chamada'}
-              </Text>
-            </TouchableOpacity>
+        <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+          <Pressable style={styles.modalOverlay} onPress={() => setShowNewSession(false)}>
+            <Pressable style={styles.modalCard} onPress={() => {}}>
+              <Text style={styles.modalTitle} accessibilityRole="header">Novo encontro</Text>
+              <Text style={styles.fieldLabel}>Data (dd/mm/aaaa)</Text>
+              <TextInput
+                style={styles.input}
+                value={newDate}
+                onChangeText={(text) => setNewDate(maskBrDate(text))}
+                placeholder="23/08/2026"
+                placeholderTextColor={colors.textTertiary}
+                keyboardType="number-pad"
+                maxLength={10}
+              />
+              <Text style={styles.fieldLabel}>Tema (opcional)</Text>
+              <TextInput
+                style={styles.input}
+                value={newTopic}
+                onChangeText={setNewTopic}
+                placeholder="Ex.: Parábolas de Jesus"
+                placeholderTextColor={colors.textTertiary}
+              />
+              <TouchableOpacity
+                style={[styles.primaryBtn, creating && { opacity: 0.6 }]}
+                disabled={creating}
+                onPress={() => void handleCreateSession()}
+              >
+                <Text style={styles.primaryBtnText}>
+                  {creating ? 'Criando...' : 'Criar e fazer a chamada'}
+                </Text>
+              </TouchableOpacity>
+            </Pressable>
           </Pressable>
-        </Pressable>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* Aviso às famílias */}
       <Modal visible={showNotify} transparent animationType="fade" onRequestClose={() => setShowNotify(false)}>
-        <Pressable style={styles.modalOverlay} onPress={() => setShowNotify(false)}>
-          <Pressable style={styles.modalCard} onPress={() => {}}>
-            <Text style={styles.modalTitle}>Avisar as famílias</Text>
-            <Text style={styles.fieldLabel}>
-              A mensagem chega por notificação aos catequizandos e responsáveis da turma.
-            </Text>
-            <TextInput
-              style={[styles.input, { minHeight: 90, textAlignVertical: 'top' }]}
-              value={notifyText}
-              onChangeText={setNotifyText}
-              placeholder="Ex.: Domingo o encontro será na capela. Trazer a Bíblia!"
-              placeholderTextColor={colors.textTertiary}
-              multiline
-              maxLength={500}
-            />
-            <TouchableOpacity
-              style={[styles.primaryBtn, notifying && { opacity: 0.6 }]}
-              disabled={notifying}
-              onPress={() => void handleNotifyFamilies()}
-            >
-              <Text style={styles.primaryBtnText}>{notifying ? 'Enviando...' : 'Enviar aviso'}</Text>
-            </TouchableOpacity>
+        <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+          <Pressable style={styles.modalOverlay} onPress={() => setShowNotify(false)}>
+            <Pressable style={styles.modalCard} onPress={() => {}}>
+              <Text style={styles.modalTitle} accessibilityRole="header">Avisar as famílias</Text>
+              <Text style={styles.fieldLabel}>
+                A mensagem chega por notificação aos catequizandos e responsáveis da turma.
+              </Text>
+              <TextInput
+                style={[styles.input, { minHeight: 90, textAlignVertical: 'top' }]}
+                value={notifyText}
+                onChangeText={setNotifyText}
+                placeholder="Ex.: Domingo o encontro será na capela. Trazer a Bíblia!"
+                placeholderTextColor={colors.textTertiary}
+                multiline
+                maxLength={500}
+              />
+              <TouchableOpacity
+                style={[styles.primaryBtn, notifying && { opacity: 0.6 }]}
+                disabled={notifying}
+                onPress={() => void handleNotifyFamilies()}
+              >
+                <Text style={styles.primaryBtnText}>{notifying ? 'Enviando...' : 'Enviar aviso'}</Text>
+              </TouchableOpacity>
+            </Pressable>
           </Pressable>
-        </Pressable>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* Recusar com motivo */}
       <Modal visible={!!rejectTarget} transparent animationType="fade" onRequestClose={() => setRejectTarget(null)}>
-        <Pressable style={styles.modalOverlay} onPress={() => setRejectTarget(null)}>
-          <Pressable style={styles.modalCard} onPress={() => {}}>
-            <Text style={styles.modalTitle}>Recusar inscrição · {rejectTarget?.name ?? ''}</Text>
-            <Text style={styles.fieldLabel}>
-              Motivo (opcional — a família vê no card e no aviso)
-            </Text>
-            <TextInput
-              style={[styles.input, { minHeight: 80, textAlignVertical: 'top' }]}
-              value={rejectReason}
-              onChangeText={setRejectReason}
-              placeholder="Ex.: turma incompatível com a idade — procure a turma infantil"
-              placeholderTextColor={colors.textTertiary}
-              multiline
-              maxLength={300}
-            />
-            <TouchableOpacity
-              style={[styles.primaryBtn, { backgroundColor: colors.error ?? '#d9534f' }, rejecting && { opacity: 0.6 }]}
-              disabled={rejecting}
-              onPress={() => void submitReject()}
-            >
-              <Text style={styles.primaryBtnText}>{rejecting ? 'Recusando...' : 'Recusar inscrição'}</Text>
-            </TouchableOpacity>
+        <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+          <Pressable style={styles.modalOverlay} onPress={() => setRejectTarget(null)}>
+            <Pressable style={styles.modalCard} onPress={() => {}}>
+              <Text style={styles.modalTitle} accessibilityRole="header">
+                Recusar inscrição · {rejectTarget?.name ?? ''}
+              </Text>
+              <Text style={styles.fieldLabel}>
+                Motivo (opcional — a família vê no card e no aviso)
+              </Text>
+              <TextInput
+                style={[styles.input, { minHeight: 80, textAlignVertical: 'top' }]}
+                value={rejectReason}
+                onChangeText={setRejectReason}
+                placeholder="Ex.: turma incompatível com a idade — procure a turma infantil"
+                placeholderTextColor={colors.textTertiary}
+                multiline
+                maxLength={300}
+              />
+              <TouchableOpacity
+                style={[styles.primaryBtn, { backgroundColor: colors.errorFill }, rejecting && { opacity: 0.6 }]}
+                disabled={rejecting}
+                onPress={() => void submitReject()}
+                accessibilityRole="button"
+              >
+                <Text style={[styles.primaryBtnText, { color: colors.onFill }]}>
+                  {rejecting ? 'Recusando...' : 'Recusar inscrição'}
+                </Text>
+              </TouchableOpacity>
+            </Pressable>
           </Pressable>
-        </Pressable>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* Aviso a UMA família */}
       <Modal visible={!!noticeTarget} transparent animationType="fade" onRequestClose={() => setNoticeTarget(null)}>
-        <Pressable style={styles.modalOverlay} onPress={() => setNoticeTarget(null)}>
-          <Pressable style={styles.modalCard} onPress={() => {}}>
-            <Text style={styles.modalTitle}>✉ Avisar a família · {noticeTarget?.name ?? ''}</Text>
-            <TextInput
-              style={[styles.input, { minHeight: 90, textAlignVertical: 'top' }]}
-              value={noticeText}
-              onChangeText={setNoticeText}
-              placeholder="Ex.: Notamos as faltas do João — está tudo bem? Podemos ajudar?"
-              placeholderTextColor={colors.textTertiary}
-              multiline
-              maxLength={500}
-            />
-            <TouchableOpacity
-              style={[styles.primaryBtn, sendingNotice && { opacity: 0.6 }]}
-              disabled={sendingNotice}
-              onPress={() => void submitNotice()}
-            >
-              <Text style={styles.primaryBtnText}>{sendingNotice ? 'Enviando...' : 'Enviar aviso'}</Text>
-            </TouchableOpacity>
+        <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+          <Pressable style={styles.modalOverlay} onPress={() => setNoticeTarget(null)}>
+            <Pressable style={styles.modalCard} onPress={() => {}}>
+              <Text style={styles.modalTitle} accessibilityRole="header">
+                Avisar a família · {noticeTarget?.name ?? ''}
+              </Text>
+              <TextInput
+                style={[styles.input, { minHeight: 90, textAlignVertical: 'top' }]}
+                value={noticeText}
+                onChangeText={setNoticeText}
+                placeholder="Ex.: Notamos as faltas do João — está tudo bem? Podemos ajudar?"
+                placeholderTextColor={colors.textTertiary}
+                multiline
+                maxLength={500}
+              />
+              <TouchableOpacity
+                style={[styles.primaryBtn, sendingNotice && { opacity: 0.6 }]}
+                disabled={sendingNotice}
+                onPress={() => void submitNotice()}
+              >
+                <Text style={styles.primaryBtnText}>{sendingNotice ? 'Enviando...' : 'Enviar aviso'}</Text>
+              </TouchableOpacity>
+            </Pressable>
           </Pressable>
-        </Pressable>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* Taxas (leitura) */}
       <Modal visible={!!feesView} transparent animationType="fade" onRequestClose={() => setFeesView(null)}>
         <Pressable style={styles.modalOverlay} onPress={() => setFeesView(null)}>
           <Pressable style={styles.modalCard} onPress={() => {}}>
-            <Text style={styles.modalTitle}>💰 Taxas da turma</Text>
+            <Text style={styles.modalTitle} accessibilityRole="header">Taxas da turma</Text>
             <ScrollView style={{ maxHeight: 420 }} showsVerticalScrollIndicator={false}>
               {(feesView ?? []).map((fee) => (
                 <View key={fee.id} style={{ marginBottom: 14 }}>
@@ -1461,7 +1542,12 @@ export default function CatechesisClassScreen() {
             <Text style={styles.headerTitle}>Parecer em lote</Text>
             <View style={styles.headerBtn} />
           </View>
-          <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
+          <ScrollView
+            contentContainerStyle={styles.scroll}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            automaticallyAdjustKeyboardInsets
+          >
             <Text style={styles.subtitle}>
               O mesmo período, conceito e texto valem para todos os selecionados — quem já tem
               parecer no período terá o texto substituído. Toque nos nomes para marcar/desmarcar.
@@ -1481,7 +1567,7 @@ export default function CatechesisClassScreen() {
                 >
                   <Text style={styles.callName} numberOfLines={1}>
                     {student.member.fullName}
-                    {student.status === 'COMPLETED' ? '  ✅' : ''}
+                    {student.status === 'COMPLETED' ? ' · Concluído' : ''}
                   </Text>
                   <Text style={styles.callMark}>{selected ? '✓ Incluído' : '·'}</Text>
                 </TouchableOpacity>
@@ -1508,7 +1594,7 @@ export default function CatechesisClassScreen() {
                   accessibilityLabel={`Conceito ${RATING_LABELS[value]}`}
                 >
                   <Text
-                    style={[styles.ratingChipText, batchRating === value && { color: '#fff' }]}
+                    style={[styles.ratingChipText, batchRating === value && { color: colors.onPrimary }]}
                     numberOfLines={1}
                   >
                     {RATING_LABELS[value]}
@@ -1530,6 +1616,7 @@ export default function CatechesisClassScreen() {
               style={[styles.primaryBtn, savingBatch && { opacity: 0.6 }]}
               disabled={savingBatch}
               onPress={() => void handleSaveBatch()}
+              accessibilityRole="button"
             >
               <Text style={styles.primaryBtnText}>
                 {savingBatch
@@ -1557,7 +1644,12 @@ export default function CatechesisClassScreen() {
             </Text>
             <View style={styles.headerBtn} />
           </View>
-          <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
+          <ScrollView
+            contentContainerStyle={styles.scroll}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            automaticallyAdjustKeyboardInsets
+          >
             {assessList.length === 0 ? (
               <Text style={styles.emptyLine}>Nenhum parecer registrado ainda.</Text>
             ) : (
@@ -1572,7 +1664,9 @@ export default function CatechesisClassScreen() {
               ))
             )}
 
-            <Text style={[styles.sectionTitle, { marginTop: 16, marginBottom: 8 }]}>Novo parecer</Text>
+            <Text style={[styles.sectionTitle, { marginTop: 16, marginBottom: 8 }]} accessibilityRole="header">
+              Novo parecer
+            </Text>
             <Text style={styles.fieldLabel}>Período *</Text>
             <TextInput
               style={styles.input}
@@ -1593,7 +1687,7 @@ export default function CatechesisClassScreen() {
                   accessibilityLabel={`Conceito ${RATING_LABELS[value]}`}
                 >
                   <Text
-                    style={[styles.ratingChipText, assessRating === value && { color: '#fff' }]}
+                    style={[styles.ratingChipText, assessRating === value && { color: colors.onPrimary }]}
                     numberOfLines={1}
                   >
                     {RATING_LABELS[value]}
@@ -1615,6 +1709,7 @@ export default function CatechesisClassScreen() {
               style={[styles.primaryBtn, savingAssess && { opacity: 0.6 }]}
               disabled={savingAssess}
               onPress={() => void handleSaveAssessment()}
+              accessibilityRole="button"
             >
               <Text style={styles.primaryBtnText}>{savingAssess ? 'Salvando...' : 'Salvar parecer'}</Text>
             </TouchableOpacity>
@@ -1626,75 +1721,116 @@ export default function CatechesisClassScreen() {
       <Modal
         visible={!!attendance}
         animationType="slide"
-        onRequestClose={() => setAttendance(null)}
+        onRequestClose={closeAttendance}
       >
         <View style={[styles.safe, { paddingTop: insets.top }]}>
           <View style={styles.header}>
-            <TouchableOpacity accessibilityRole="button" accessibilityLabel="Fechar" style={styles.headerBtn} onPress={() => setAttendance(null)} hitSlop={10}>
+            <TouchableOpacity accessibilityRole="button" accessibilityLabel="Fechar" style={styles.headerBtn} onPress={closeAttendance} hitSlop={10}>
               <FontAwesome5 name="times" size={18} color={colors.text} />
             </TouchableOpacity>
-            <Text style={styles.headerTitle}>
+            <Text style={styles.headerTitle} accessibilityRole="header">
               Chamada · {attendance ? dateLabel(attendance.date) : ''}
             </Text>
             <View style={styles.headerBtn} />
           </View>
           <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
-            <Text style={styles.subtitle}>
+            {attendanceIsFuture && attendance && (
+              <Notice
+                tone="warning"
+                message={`Este encontro ainda não aconteceu (${dateLabel(attendance.date)}). Faça a chamada no dia do encontro.`}
+                style={{ marginBottom: 12 }}
+              />
+            )}
+            <Text
+              style={styles.subtitle}
+              accessibilityLabel="Toque no nome para mudar: presente, atrasado, ausente, falta justificada ou sem marcação."
+            >
               Toque no nome para alternar: presente ✓ → atrasado 🕒 → ausente ✗ → falta justificada → limpar
             </Text>
             {(attendance?.students ?? []).map((student) => {
               const mark = marks[student.enrollmentId] ?? null;
               const visual = markVisual(mark);
               const hasCert = !!certAttached[student.enrollmentId];
+              const unsaved = mark !== (initialMarks[student.enrollmentId] ?? null);
+              const name = student.member.fullName;
               return (
-                <TouchableOpacity
+                <View
                   key={student.enrollmentId}
                   style={[
                     styles.callRow,
+                    styles.callRowSplit,
                     mark === 'present' && styles.callPresent,
                     mark === 'late' && styles.callLate,
                     mark === 'absent' && styles.callAbsent,
                     mark === 'justified' && styles.callJustified,
                   ]}
-                  activeOpacity={0.8}
-                  onPress={() =>
-                    setMarks((prev) => ({
-                      ...prev,
-                      [student.enrollmentId]: nextMark(prev[student.enrollmentId] ?? null),
-                    }))
-                  }
                 >
-                  <Text style={styles.callName} numberOfLines={1}>
-                    {student.member.fullName}
-                  </Text>
+                  <TouchableOpacity
+                    style={styles.callToggle}
+                    activeOpacity={0.8}
+                    onPress={() =>
+                      setMarks((prev) => ({
+                        ...prev,
+                        [student.enrollmentId]: nextMark(prev[student.enrollmentId] ?? null),
+                      }))
+                    }
+                    accessibilityRole="button"
+                    accessibilityLabel={`${name}: ${mark === null ? 'sem marcação' : visual.label}${unsaved ? ', não salvo' : ''}`}
+                    accessibilityHint="Toque para mudar"
+                  >
+                    <Text style={styles.callName} numberOfLines={1}>
+                      {name}
+                    </Text>
+                    <Text style={styles.callMark}>
+                      {visual.icon} {visual.label}
+                    </Text>
+                  </TouchableOpacity>
                   {mark === 'justified' && (
                     <TouchableOpacity
                       style={styles.callClip}
                       hitSlop={8}
-                      onPress={() => handleAttachCertificate(student.enrollmentId)}
+                      onPress={() => setCertFor(student.enrollmentId)}
+                      accessibilityRole="button"
+                      accessibilityLabel={hasCert ? `Atestado de ${name} anexado. Trocar o arquivo` : `Anexar atestado de ${name}`}
                     >
-                      <FontAwesome5 name="paperclip" size={13} color={hasCert ? colors.primary : colors.textTertiary} />
+                      <FontAwesome5 name="paperclip" size={13} color={hasCert ? colors.primary : colors.textSecondary} />
                       <Text style={[styles.callClipText, hasCert && { color: colors.primary }]}>
-                        {hasCert ? 'atestado ✓' : 'atestado'}
+                        {hasCert ? 'atestado anexado' : 'atestado'}
                       </Text>
                     </TouchableOpacity>
                   )}
-                  <Text style={styles.callMark}>
-                    {visual.icon} {visual.label}
-                  </Text>
-                </TouchableOpacity>
+                </View>
               );
             })}
             <TouchableOpacity
               style={[styles.primaryBtn, savingAttendance && { opacity: 0.6 }, { marginTop: 14 }]}
               disabled={savingAttendance}
               onPress={() => void handleSaveAttendance()}
+              accessibilityRole="button"
             >
               <Text style={styles.primaryBtnText}>
                 {savingAttendance ? 'Salvando...' : 'Salvar chamada'}
               </Text>
             </TouchableOpacity>
           </ScrollView>
+          {/* Dentro do Modal da chamada: no iOS um Modal só abre por cima do que está visível */}
+          <ChoiceSheet
+            visible={certFor !== null}
+            onClose={() => setCertFor(null)}
+            title="Anexar atestado"
+            message="Fotografe, escolha da galeria ou anexe um PDF (até 8 MB)."
+            options={(() => {
+              const enrollmentId = certFor;
+              const pick = (source: UploadSource) => () => {
+                if (enrollmentId) void attachCertificate(enrollmentId, source);
+              };
+              return [
+                { label: 'Tirar foto', icon: 'camera', onPress: pick('camera') },
+                { label: 'Escolher da galeria', icon: 'images', onPress: pick('gallery') },
+                { label: 'Arquivo PDF', icon: 'file-pdf', onPress: pick('file') },
+              ];
+            })()}
+          />
         </View>
       </Modal>
     </SafeAreaView>
@@ -1754,6 +1890,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 8,
     },
     sectionTitle: { fontSize: 16, fontWeight: '800', color: colors.text },
+    headBtns: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 8, flexShrink: 1 },
     newBtn: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -1762,8 +1899,9 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 10,
       paddingHorizontal: 12,
       paddingVertical: 7,
+      minHeight: 44,
     },
-    newBtnText: { color: '#fff', fontSize: 12.5, fontWeight: '700' },
+    newBtnText: { color: colors.onPrimary, fontSize: 12.5, fontWeight: '700' },
     emptyLine: { fontSize: 13, color: colors.textSecondary, fontStyle: 'italic', marginBottom: 8 },
 
     sessionCard: {
@@ -1788,7 +1926,11 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginTop: 2,
     },
     showAllBtn: {
+      flexDirection: 'row',
       alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      minHeight: 44,
       paddingVertical: 10,
       borderWidth: 1.5,
       borderColor: colors.border,
@@ -1812,11 +1954,19 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 8,
     },
     decisionBtn: {
-      width: 38,
-      height: 38,
+      width: 44,
+      height: 44,
       borderRadius: 10,
       alignItems: 'center',
       justifyContent: 'center',
+    },
+    chatBtn: {
+      minWidth: 44,
+      minHeight: 44,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 3,
     },
     studentRow: {
       flexDirection: 'row',
@@ -1846,7 +1996,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     fieldLabel: { fontSize: 12.5, fontWeight: '700', color: colors.textSecondary, marginTop: 6 },
     input: {
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       borderRadius: 10,
       paddingHorizontal: 12,
       paddingVertical: 10,
@@ -1858,10 +2008,12 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.primary,
       borderRadius: 12,
       paddingVertical: 13,
+      minHeight: 48,
       alignItems: 'center',
+      justifyContent: 'center',
       marginTop: 12,
     },
-    primaryBtnText: { color: '#fff', fontSize: 15, fontWeight: '800' },
+    primaryBtnText: { color: colors.onPrimary, fontSize: 15, fontWeight: '800' },
 
     attendanceRowLike: {
       flexDirection: 'row',
@@ -1888,10 +2040,12 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     ratingRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 4, marginBottom: 4 },
     ratingChip: {
       borderWidth: 1.5,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       borderRadius: 999,
       paddingHorizontal: 11,
       paddingVertical: 6,
+      minHeight: 40,
+      justifyContent: 'center',
     },
     ratingChipSelected: { backgroundColor: colors.primary, borderColor: colors.primary },
     ratingChipText: { fontSize: 12.5, fontWeight: '700', color: colors.textSecondary },
@@ -1910,13 +2064,16 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     callPresent: { borderColor: colors.success },
     callLate: { borderColor: colors.warning },
-    callAbsent: { borderColor: colors.error ?? '#d9534f' },
+    callAbsent: { borderColor: colors.error },
     // Falta justificada: âmbar tracejado — diferente da falta "seca"
     callJustified: { borderColor: colors.warning, borderStyle: 'dashed' },
     callName: { flex: 1, fontSize: 15, fontWeight: '600', color: colors.text },
     callMark: { fontSize: 13.5, fontWeight: '700', color: colors.textSecondary },
-    callClip: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 4 },
-    callClipText: { fontSize: 11.5, fontWeight: '700', color: colors.textTertiary },
+    // Chamada: a linha tem dois toques (mudar a marcação e anexar atestado)
+    callRowSplit: { paddingVertical: 0 },
+    callToggle: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 13 },
+    callClip: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 4, minHeight: 44 },
+    callClipText: { fontSize: 11.5, fontWeight: '700', color: colors.textSecondary },
     gridBtn: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -1942,6 +2099,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 999,
       paddingHorizontal: 12,
       paddingVertical: 7,
+      minHeight: 44,
     },
     toolChipText: { fontSize: 12.5, fontWeight: '700', color: colors.text },
     topicRow: {
@@ -1957,7 +2115,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     topicDate: { fontSize: 12.5, fontWeight: '800', color: colors.textSecondary },
     topicInput: {
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       borderRadius: 10,
       paddingHorizontal: 10,
       paddingVertical: 8,

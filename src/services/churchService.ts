@@ -1,5 +1,6 @@
 import axios from 'axios';
-import api, { getErrorMessage } from '../config/api';
+// USE_MOCK de config/api: só vale em desenvolvimento (nunca num build/OTA de produção)
+import api, { USE_MOCK, getErrorMessage } from '../config/api';
 
 // ============================================
 // TIPOS
@@ -85,15 +86,6 @@ export interface CommunityAncestors {
   dioceseId: string;
   parishId: string;
 }
-
-// ============================================
-// CONFIGURAÇÃO
-// ============================================
-
-/**
- * Flag para usar mock ou API real
- */
-const USE_MOCK = process.env.EXPO_PUBLIC_USE_MOCK === 'true';
 
 // ============================================
 // MOCK DATA

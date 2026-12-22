@@ -19,6 +19,7 @@ import {
   onAuthFailure,
   onPasswordChangeRequired,
 } from '../config/api';
+import { clearSessionEnded, markSessionEnded } from '../utils/sessionNotice';
 
 // ============================================
 // TIPOS
@@ -83,7 +84,7 @@ const MANAGEMENT_ROLES = new Set([
   'PASTORAL_COORDINATOR',
 ]);
 
-const isManager = (user: User | null | undefined): boolean => !!user && MANAGEMENT_ROLES.has(user.role);
+export const isManager = (user: User | null | undefined): boolean => !!user && MANAGEMENT_ROLES.has(user.role);
 
 /**
  * Antes de decidir "tem comunidade?" depois do login: se o gestor veio sem
@@ -145,6 +146,9 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const appState = useRef<AppStateStatus>(AppState.currentState);
+  // Havia alguém logado quando a sessão caiu? (visitante não recebe o aviso)
+  const hadUserRef = useRef(false);
+  hadUserRef.current = !!user;
 
   // ============================================
   // EFEITOS
@@ -168,6 +172,19 @@ export function AuthProvider({ children }: AuthProviderProps) {
             // uma consulta ao /users/me antes de abrir — sem rede, segue como está
             const resolved = await resolveManagerCommunity(storedUser);
             setUser(resolved);
+            // Papel, pastorais e comunidade podem ter mudado no painel desde a
+            // última vez: atualiza em segundo plano, sem segurar a abertura
+            // (sem rede, segue com o que estava salvo)
+            if (resolved === storedUser) {
+              authService
+                .getCurrentUser()
+                .then((fresh) =>
+                  setUser((previous) =>
+                    previous && previous.id === fresh.id ? keepManagerCommunity(previous, fresh) : previous,
+                  ),
+                )
+                .catch(() => undefined);
+            }
           } else {
             // Token existe mas usuário não, limpa tudo
             await clearTokens();
@@ -192,6 +209,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
    */
   useEffect(() => {
     const unsubscribe = onAuthFailure(() => {
+      // A tela de login explica por que voltou para ela
+      if (hadUserRef.current) markSessionEnded();
       setUser(null);
       // A conta caiu sem "Sair": a fila offline e os lembretes dela não
       // podem ficar para quem entrar depois neste aparelho (B24)
@@ -256,6 +275,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       // Gestor: decide a comunidade com o que o login devolveu (comunidade de
       // fé) e, se veio vazio, com UMA consulta ao /users/me — antes do setUser,
       // para o layout não abrir o assistente por um instante
+      clearSessionEnded();
       setUser(await resolveManagerCommunity(result.user));
       return { requiresTwoFactor: false, newDevice: !!result.newDevice, account: accountOf(result.user) };
     } catch (error) {
@@ -271,6 +291,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const completeTwoFactorSignIn = useCallback(
     async (challengeToken: string, code: string): Promise<SignInResult> => {
       const response: AuthResponse = await authService.loginWithTwoFactor(challengeToken, code);
+      clearSessionEnded();
       setUser(await resolveManagerCommunity(response.user));
       return { requiresTwoFactor: false, newDevice: !!response.newDevice, account: accountOf(response.user) };
     },
@@ -283,6 +304,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const register = useCallback(async (data: RegisterData): Promise<void> => {
     try {
       const response: AuthResponse = await authService.register(data);
+      clearSessionEnded();
       setUser(response.user);
     } catch (error) {
       // Re-throw para que o componente possa tratar
@@ -303,12 +325,14 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }
   }, []);
 
+  /**
+   * Só sai quando o servidor encerrou as sessões. Com falha (sem rede, 5xx, 429)
+   * os tokens seguem guardados: sair "pela metade" levaria ao login e o app
+   * voltaria logado sozinho na próxima abertura. A tela mostra o erro.
+   */
   const signOutAllDevices = useCallback(async (): Promise<void> => {
-    try {
-      await authService.logoutAllDevices();
-    } finally {
-      setUser(null);
-    }
+    await authService.logoutAllDevices();
+    setUser(null);
   }, []);
 
   /**

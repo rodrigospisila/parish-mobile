@@ -160,7 +160,7 @@ export default function PinPickerModal({ visible, colors, dark, initial, current
             accessibilityRole="button"
             accessibilityState={{ disabled: !closeEnough }}
           >
-            <FontAwesome5 name="check" size={15} color="#fff" />
+            <FontAwesome5 name="check" size={15} color={colors.onPrimary} />
             <Text style={styles.confirmText}>Confirmar este lugar</Text>
           </TouchableOpacity>
         </View>
@@ -248,7 +248,8 @@ function createStyles(colors: ThemeColors) {
       borderRadius: 12,
       backgroundColor: colors.primary,
     },
-    confirmDisabled: { backgroundColor: colors.disabled },
-    confirmText: { color: '#fff', fontSize: 16, fontWeight: '800' },
+    // Desabilitado: mesma cor com opacidade (o cinza `disabled` no escuro parece botão ativo)
+    confirmDisabled: { opacity: 0.5 },
+    confirmText: { color: colors.onPrimary, fontSize: 16, fontWeight: '800' },
   });
 }

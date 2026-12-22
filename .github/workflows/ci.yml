@@ -57,6 +57,9 @@ jobs:
         run: pnpm exec expo customize tsconfig.json
       - name: Tipos (tsc --noEmit)
         run: pnpm exec tsc --noEmit
+      # Regra da loja: toda entrada do dízimo consulta TITHE_HIDDEN (iOS)
+      - name: Dízimo escondido no iOS (checagem estática)
+        run: pnpm run check:store-rules
       # Pega erro de bundle (import quebrado, módulo inexistente, sintaxe que o
       # Metro não aceita) sem precisar de build nativo
       - name: Bundle iOS (expo export)

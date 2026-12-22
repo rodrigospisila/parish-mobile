@@ -14,15 +14,35 @@ import {
 } from '../../src/components/auth';
 
 /**
+ * "E-mail ou celular" (mesma regra do login): com @ é e-mail; senão, precisa
+ * ter DDD + número (10 ou 11 dígitos, ou 12–13 com o 55). O backend normaliza.
+ * Conta criada por convite só com o celular não tem e-mail para digitar.
+ */
+const toResetTarget = (typed: string): { email: string } | { phone: string } | null => {
+  const value = typed.trim();
+  if (value.includes('@')) return { email: value };
+  const digits = value.replace(/\D/g, '');
+  if (digits.length >= 10 && digits.length <= 13) return { phone: value };
+  return null;
+};
+
+/**
+ * O código tem 64 letras e números. Quem copia o SMS ou o e-mail costuma colar a
+ * mensagem inteira ("Código de redefinição Parish: … (vale por 30 min)."): fica só o código.
+ */
+const extractResetCode = (value: string): string => /[a-f0-9]{64}/i.exec(value)?.[0] ?? value;
+
+/**
  * Recuperação de senha por autoatendimento (roadmap 1.4).
  * Etapa 1 solicita o código; etapa 2 redefine a senha com o código recebido.
  */
 export default function ForgotPasswordScreen() {
   const router = useRouter();
   const [step, setStep] = useState<'request' | 'reset' | 'done'>('request');
-  // Vem preenchido quando a pessoa já digitou o e-mail na tela de login
-  const params = useLocalSearchParams<{ email?: string }>();
-  const [email, setEmail] = useState(typeof params.email === 'string' ? params.email : '');
+  // Vem preenchido quando a pessoa já digitou o e-mail ou o celular no login/cadastro
+  const params = useLocalSearchParams<{ login?: string; email?: string }>();
+  const initialLogin = typeof params.login === 'string' ? params.login : params.email;
+  const [email, setEmail] = useState(typeof initialLogin === 'string' ? initialLogin : '');
   const [token, setToken] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -43,14 +63,19 @@ export default function ForgotPasswordScreen() {
 
   const handleRequest = async () => {
     if (!email.trim()) {
-      showError('Digite o e-mail da sua conta.');
+      showError('Digite o e-mail ou o celular da sua conta.');
+      return;
+    }
+    const target = toResetTarget(email);
+    if (!target) {
+      showError('Digite o e-mail ou o celular com DDD.');
       return;
     }
     Keyboard.dismiss();
     clearError();
     setIsLoading(true);
     try {
-      const message = await authService.forgotPassword({ email: email.trim() });
+      const message = await authService.forgotPassword(target);
       setNotice(message);
       setToken('');
       setStep('reset');
@@ -91,7 +116,8 @@ export default function ForgotPasswordScreen() {
     } catch (error: any) {
       const raw: string = error?.message || '';
       showError(
-        /token/i.test(raw)
+        // Servidor novo: "O código de redefinição está errado…"; antigo: "Token inválido…"
+        error?.status === 400 && /código|token/i.test(raw)
           ? 'O código está errado ou já venceu. Confira o código ou peça outro.'
           : authErrorMessage(error, 'Não foi possível salvar a nova senha. Tente novamente.'),
       );
@@ -104,6 +130,13 @@ export default function ForgotPasswordScreen() {
     clearError();
     setNotice('');
     setStep('request');
+  };
+
+  // Cada pedido novo invalida o código anterior: quem já tem o código vai direto
+  const goToCodeStep = () => {
+    clearError();
+    setNotice('');
+    setStep('reset');
   };
 
   const footer = (
@@ -121,14 +154,15 @@ export default function ForgotPasswordScreen() {
         <AuthCard
           icon="key"
           title="Esqueceu a senha?"
-          subtitle="Digite o e-mail da sua conta. Vamos mandar um código para você criar uma senha nova."
+          subtitle="Digite o e-mail ou o celular da sua conta. Vamos mandar um código para você criar uma senha nova."
         >
           <AuthErrorBox message={errorMessage} />
 
           <AuthField
-            label="E-mail"
-            icon="envelope"
-            placeholder="seu@email.com"
+            label="E-mail ou celular"
+            icon="user"
+            placeholder="seu@email.com ou celular"
+            hint="Celular com DDD, do jeito que você usa para entrar."
             keyboardType="email-address"
             autoCapitalize="none"
             autoCorrect={false}
@@ -142,6 +176,13 @@ export default function ForgotPasswordScreen() {
           />
 
           <AuthButton label="Enviar código" busyLabel="Enviando…" onPress={handleRequest} loading={isLoading} />
+          <AuthLink
+            label="Já tenho o código"
+            onPress={goToCodeStep}
+            disabled={isLoading}
+            accessibilityRole="button"
+            style={styles.centerLink}
+          />
           {footer}
         </AuthCard>
       )}
@@ -159,7 +200,7 @@ export default function ForgotPasswordScreen() {
             label="Código recebido"
             icon="hashtag"
             placeholder="Cole ou digite o código"
-            hint="O código chega por SMS ou e-mail. Você pode copiar e colar aqui."
+            hint="O código chega por SMS ou e-mail. Pode colar a mensagem inteira: o app pega só o código."
             autoCapitalize="none"
             autoCorrect={false}
             autoComplete="off"
@@ -167,7 +208,7 @@ export default function ForgotPasswordScreen() {
             submitBehavior="submit"
             onSubmitEditing={() => passwordRef.current?.focus()}
             value={token}
-            onChangeText={onEdit(setToken)}
+            onChangeText={onEdit((value) => setToken(extractResetCode(value)))}
             editable={!isLoading}
           />
           <AuthField

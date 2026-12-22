@@ -6,11 +6,15 @@ import {
   TouchableOpacity,
   StyleSheet,
   FlatList,
-  SafeAreaView,
   TextInput,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useColors } from '../context/ThemeContext';
+import { IconButton } from './ui';
+
+/** Busca sem acento e sem caixa: "sao jose" acha "São José" */
+const fold = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
 interface Item {
   label: string;
@@ -38,6 +42,8 @@ const SelectModal: React.FC<SelectModalProps> = ({
   icon,
 }) => {
   const colors = useColors();
+  // Android edge-to-edge: o Modal desenha sob a barra de status e a de navegação
+  const insets = useSafeAreaInsets();
   const [modalVisible, setModalVisible] = useState(false);
   const [query, setQuery] = useState('');
 
@@ -45,9 +51,9 @@ const SelectModal: React.FC<SelectModalProps> = ({
   const displayValue = selectedItem ? selectedItem.label : placeholder;
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = fold(query.trim());
     if (!q) return items;
-    return items.filter((i) => i.label.toLowerCase().includes(q));
+    return items.filter((i) => fold(i.label).includes(q));
   }, [items, query]);
 
   const showSearch = items.length > 6;
@@ -72,6 +78,9 @@ const SelectModal: React.FC<SelectModalProps> = ({
         onPress={open}
         disabled={disabled}
         activeOpacity={0.7}
+        accessibilityRole="button"
+        accessibilityLabel={`${label}: ${displayValue}`}
+        accessibilityHint="Abre a lista de opções"
       >
         {icon && (
           <Ionicons
@@ -93,17 +102,17 @@ const SelectModal: React.FC<SelectModalProps> = ({
         visible={modalVisible}
         onRequestClose={() => setModalVisible(false)}
       >
-        <SafeAreaView style={styles.modalContainer}>
+        <View style={[styles.modalContainer, { paddingTop: insets.top }]}>
           <View style={styles.modalHeader}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.modalTitle}>{label}</Text>
+              <Text style={styles.modalTitle} accessibilityRole="header">
+                {label}
+              </Text>
               <Text style={styles.modalSubtitle}>
                 {items.length} {items.length === 1 ? 'opção' : 'opções'}
               </Text>
             </View>
-            <TouchableOpacity accessibilityRole="button" accessibilityLabel="Fechar" style={styles.closeBtn} onPress={() => setModalVisible(false)} hitSlop={8}>
-              <Ionicons name="close" size={26} color={colors.text} />
-            </TouchableOpacity>
+            <IconButton icon="times" label="Fechar" iconSize={22} onPress={() => setModalVisible(false)} />
           </View>
 
           {showSearch && (
@@ -111,6 +120,7 @@ const SelectModal: React.FC<SelectModalProps> = ({
               <Ionicons name="search" size={16} color={colors.textTertiary} />
               <TextInput
                 style={styles.searchInput}
+                accessibilityLabel={`Buscar ${label.toLowerCase()}`}
                 placeholder="Buscar…"
                 placeholderTextColor={colors.placeholder}
                 value={query}
@@ -130,6 +140,7 @@ const SelectModal: React.FC<SelectModalProps> = ({
             data={filtered}
             keyExtractor={(item) => item.value}
             keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ paddingBottom: insets.bottom }}
             ListEmptyComponent={<Text style={styles.empty}>Nenhum resultado para “{query}”.</Text>}
             renderItem={({ item }) => {
               const isSel = item.value === selectedValue;
@@ -138,6 +149,8 @@ const SelectModal: React.FC<SelectModalProps> = ({
                   style={[styles.itemContainer, isSel && styles.itemSelected]}
                   onPress={() => handleSelect(item.value)}
                   activeOpacity={0.7}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isSel }}
                 >
                   <View style={[styles.itemDot, isSel && styles.itemDotSel]} />
                   <Text style={[styles.itemText, isSel && styles.itemTextSel]} numberOfLines={2}>
@@ -148,7 +161,7 @@ const SelectModal: React.FC<SelectModalProps> = ({
               );
             }}
           />
-        </SafeAreaView>
+        </View>
       </Modal>
     </View>
   );
@@ -174,7 +187,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       minHeight: 52,
       paddingHorizontal: 14,
       borderWidth: 1.5,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       borderRadius: 12,
       backgroundColor: colors.inputBackground,
     },
@@ -220,12 +233,6 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       color: colors.textTertiary,
       marginTop: 2,
     },
-    closeBtn: {
-      width: 40,
-      height: 40,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
     searchBox: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -238,7 +245,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 12,
       backgroundColor: colors.inputBackground,
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
     },
     searchInput: {
       flex: 1,

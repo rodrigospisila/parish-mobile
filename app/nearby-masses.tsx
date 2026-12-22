@@ -62,6 +62,7 @@ import {
 } from '../src/components/map/format';
 import { openDirectionsTo } from '../src/components/map/directions';
 import { useTrackScreen } from '../src/services/analytics';
+import { describeLoadError } from '../src/components/ui';
 
 /**
  * Mapa das igrejas ("Missas por perto").
@@ -173,6 +174,8 @@ export default function NearbyMassesScreen() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [offlineAt, setOfflineAt] = useState<number | null>(null);
+  // Sem resposta (sem internet) × servidor com erro: muda o texto da busca salva
+  const [offlineByServer, setOfflineByServer] = useState(false);
   const [types, setTypes] = useState<string[]>(['MASS']);
   const [day, setDay] = useState<DayFilter>('all');
   // Filtro de horário: vale só enquanto a tela está aberta (reabrir = intervalo inteiro)
@@ -328,6 +331,7 @@ export default function NearbyMassesScreen() {
         if (cached?.data?.result?.mode) {
           setArea(cached.data.result);
           setOfflineAt(cached.cachedAt);
+          setOfflineByServer(describeLoadError(e?.cause ?? e).kind !== 'offline');
           return;
         }
       }
@@ -631,15 +635,24 @@ export default function NearbyMassesScreen() {
     : clusterData
       ? `${igrejas(clusterTotal)} nesta área`
       : `${igrejas(count)} nesta área`;
+  // Nada com pino conferido na área (o servidor esconde os aproximados por padrão):
+  // a saída fica à vista, e não só dentro da lista fechada
+  const onlyApproxHint = !!result && result.communities.length === 0 && !approx && !error;
   const panelSubtitle = offlineAt
-    ? `Sem conexão — busca salva de ${format(new Date(offlineAt), 'dd/MM HH:mm')}`
+    ? `${offlineByServer ? 'Não foi possível atualizar' : 'Sem conexão'} — busca salva de ${format(new Date(offlineAt), 'dd/MM HH:mm')}`
     : clusterData
       ? 'Aproxime o mapa para ver a lista'
       : result?.truncated
         ? 'Mostrando parte das igrejas — aproxime o mapa para ver todas'
-        : result
-          ? 'Toque numa igreja para ver os horários'
-          : null;
+        : result && count === 0
+          ? onlyApproxHint
+            ? 'Nenhuma com localização conferida aqui'
+            : result.communities.length > 0
+              ? 'Nenhuma celebração com estes filtros'
+              : 'Mova o mapa ou busque outra cidade'
+          : result
+            ? 'Toque numa igreja para ver os horários'
+            : null;
   const emptyText = error && !area
     ? error
     : clusterData
@@ -659,6 +672,13 @@ export default function NearbyMassesScreen() {
     if (loading) return { icon: null, text: 'Carregando…' };
     if (error) {
       return { icon: 'exclamation-circle', text: 'Falha na busca — tentar de novo', onPress: () => reloadView(filtersRef.current) };
+    }
+    if (onlyApproxHint) {
+      return {
+        icon: 'map-marker-alt',
+        text: 'Mostrar igrejas com localização aproximada',
+        onPress: () => setApprox(true),
+      };
     }
     return null;
   })();
@@ -701,7 +721,13 @@ export default function NearbyMassesScreen() {
         onLayout={(e) => setTopH(Math.round(e.nativeEvent.layout.height))}
       >
         <View style={styles.searchRow}>
-          <TouchableOpacity style={styles.roundBtn} onPress={goBack} hitSlop={8} accessibilityLabel="Voltar">
+          <TouchableOpacity
+            style={styles.roundBtn}
+            onPress={goBack}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="Voltar"
+          >
             <FontAwesome5 name="arrow-left" size={16} color={colors.text} />
           </TouchableOpacity>
           <View style={styles.searchBox}>
@@ -731,7 +757,8 @@ export default function NearbyMassesScreen() {
                   setPlaces(null);
                   setSearchError(null);
                 }}
-                hitSlop={8}
+                hitSlop={12}
+                accessibilityRole="button"
                 accessibilityLabel="Limpar busca"
               >
                 <FontAwesome5 name="times-circle" size={15} color={colors.textTertiary} solid />
@@ -774,13 +801,15 @@ export default function NearbyMassesScreen() {
             onPress={pill.onPress}
             disabled={!pill.onPress}
             activeOpacity={0.85}
+            accessibilityRole={pill.onPress ? 'button' : 'text'}
+            accessibilityLiveRegion="polite"
           >
             {pill.icon ? (
-              <FontAwesome5 name={pill.icon as never} size={12} color={pill.onPress ? '#fff' : colors.text} />
+              <FontAwesome5 name={pill.icon as never} size={12} color={pill.onPress ? colors.onPrimary : colors.text} />
             ) : (
               <ActivityIndicator size="small" color={colors.primary} />
             )}
-            <Text style={[styles.pillText, pill.onPress ? { color: '#fff' } : null]}>{pill.text}</Text>
+            <Text style={[styles.pillText, pill.onPress ? { color: colors.onPrimary } : null]}>{pill.text}</Text>
           </TouchableOpacity>
         </View>
       )}
@@ -842,6 +871,7 @@ export default function NearbyMassesScreen() {
           style={[styles.locBtn, { bottom: bottomCover + 14 }]}
           onPress={() => locate(false)}
           activeOpacity={0.85}
+          accessibilityRole="button"
           accessibilityLabel="Minha localização"
         >
           {locating ? (
@@ -934,7 +964,7 @@ function createStyles(colors: ThemeColors) {
       backgroundColor: colors.surface,
       ...shadow,
     },
-    pillAction: { backgroundColor: colors.primary },
+    pillAction: { backgroundColor: colors.primary, minHeight: 44 },
     pillQuiet: { paddingVertical: 6, paddingHorizontal: 12, opacity: 0.92 },
     pillText: { fontSize: 13, fontWeight: '800', color: colors.text },
     dropdown: {

@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { FontAwesome5 } from '@expo/vector-icons';
 import type { ThemeColors } from '../../constants/Colors';
+import { useFontScale } from '../../hooks/useFontScale';
 import {
   FULL_TIME_RANGE,
   TIME_STEPS,
@@ -61,14 +62,14 @@ export default function TimeFilter({ colors, range, onChange, open, onToggleOpen
           }
           accessibilityHint={open ? 'Fecha a barra de horário' : 'Abre a barra para escolher o horário'}
         >
-          <FontAwesome5 name="clock" size={12} color={active ? '#fff' : colors.textSecondary} />
+          <FontAwesome5 name="clock" size={12} color={active ? colors.onPrimary : colors.textSecondary} />
           <Text style={[styles.chipText, active && styles.chipTextActive]}>
             {active ? timeRangeShort(range) : 'Qualquer horário'}
           </Text>
           <FontAwesome5
             name={open ? 'chevron-up' : 'chevron-down'}
             size={10}
-            color={active ? '#fff' : colors.textSecondary}
+            color={active ? colors.onPrimary : colors.textSecondary}
           />
         </TouchableOpacity>
         {active && (
@@ -109,6 +110,8 @@ function RangePanel({
   const [draft, setDraft] = useState<TimeRange>(range);
   const [dragging, setDragging] = useState<0 | 1 | null>(null);
   const [trackW, setTrackW] = useState(0);
+  const { scaled } = useFontScale();
+  const tickLabelW = scaled(40);
 
   const draftRef = useRef<TimeRange>(range);
   const trackWRef = useRef(0);
@@ -260,10 +263,15 @@ function RangePanel({
         )}
       </View>
 
-      <View style={styles.ticksRow} pointerEvents="none">
+      {/* Rótulos em posição absoluta: a linha cresce com a fonte do sistema para não cortá-los */}
+      <View style={{ height: scaled(16) }} pointerEvents="none">
         {trackW > 0 &&
           TICKS.map((t) => (
-            <Text key={t} style={[styles.tickLabel, { left: x(t) - 20 }]}>
+            <Text
+              key={t}
+              style={[styles.tickLabel, { left: x(t) - tickLabelW / 2, width: tickLabelW }]}
+              numberOfLines={1}
+            >
               {t === TIME_STEPS ? '24h' : `${t / 2}h`}
             </Text>
           ))}
@@ -287,17 +295,19 @@ function createStyles(colors: ThemeColors) {
       flexDirection: 'row',
       alignItems: 'center',
       gap: 7,
+      // Mesma altura e letra dos chips de MapFilters, logo acima
+      minHeight: 40,
       paddingHorizontal: 12,
       paddingVertical: 7,
       borderRadius: 18,
       backgroundColor: colors.surface,
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       ...shadow,
     },
     chipActive: { backgroundColor: colors.primary, borderColor: colors.primary },
-    chipText: { fontSize: 12.5, fontWeight: '700', color: colors.textSecondary },
-    chipTextActive: { color: '#fff' },
+    chipText: { fontSize: 14, fontWeight: '700', color: colors.textSecondary },
+    chipTextActive: { color: colors.onPrimary },
     clearBtn: {
       width: 32,
       height: 32,
@@ -362,7 +372,7 @@ function createStyles(colors: ThemeColors) {
       width: 26,
       height: 26,
       borderRadius: 13,
-      backgroundColor: '#fff',
+      backgroundColor: colors.switchThumb,
       borderWidth: 3,
       borderColor: colors.primary,
       shadowColor: '#000',
@@ -372,10 +382,8 @@ function createStyles(colors: ThemeColors) {
       elevation: 3,
     },
     thumbActive: { width: 32, height: 32, borderRadius: 16 },
-    ticksRow: { height: 16 },
     tickLabel: {
       position: 'absolute',
-      width: 40,
       textAlign: 'center',
       fontSize: 11,
       fontWeight: '600',

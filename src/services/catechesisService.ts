@@ -1,5 +1,8 @@
+import { Alert } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
+import * as ImagePicker from 'expo-image-picker';
+import * as DocumentPicker from 'expo-document-picker';
 import axios from 'axios';
 import api, { getAccessToken, getErrorMessage } from '../config/api';
 
@@ -182,12 +185,50 @@ export interface FamilyCatechesisItem {
   imageConsent?: boolean | null;
   /** Termo LGPD da matrícula ainda não registrado — o app pede o aceite (M8) */
   guardianConsentPending?: boolean;
+  /**
+   * Esta conta pode responder o termo. false = matrícula do próprio
+   * catequizando que precisa de responsável (o servidor recusaria a resposta).
+   * Servidor antigo não manda o campo.
+   */
+  canAnswerConsent?: boolean;
+  /** Matrícula da própria conta, sem responsável e sem data de nascimento: o termo pede a data */
+  consentNeedsBirthDate?: boolean;
+  /** A paróquia ligou a conferência de documentos por IA (servidor antigo não manda) */
+  aiDocCheckAvailable?: boolean;
+  /** A família autorizou a leitura dos documentos por IA nesta matrícula */
+  aiDocCheckConsent?: boolean;
 }
 
-/** Matrículas cujo termo ainda deve ser pedido ao responsável (recusadas e concluídas ficam de fora). */
+const isOpenEnrollment = (item: FamilyCatechesisItem): boolean =>
+  item.status === 'ACTIVE' || item.status === 'PENDING_APPROVAL' || item.status === 'WAITLISTED';
+
+/**
+ * Matrículas cujo termo ESTA conta deve responder (recusadas e concluídas
+ * ficam de fora). Quem não pode responder vê isConsentAwaitingGuardian.
+ */
 export const isConsentPending = (item: FamilyCatechesisItem): boolean =>
   item.guardianConsentPending === true &&
-  (item.status === 'ACTIVE' || item.status === 'PENDING_APPROVAL' || item.status === 'WAITLISTED');
+  (item.canAnswerConsent !== false || item.consentNeedsBirthDate === true) &&
+  isOpenEnrollment(item);
+
+/** Termo pendente que cabe ao responsável ou à equipe — aviso sem ação para esta conta. */
+export const isConsentAwaitingGuardian = (item: FamilyCatechesisItem): boolean =>
+  item.guardianConsentPending === true &&
+  item.canAnswerConsent === false &&
+  item.consentNeedsBirthDate !== true &&
+  isOpenEnrollment(item);
+
+/** Termo já respondido por esta conta: ela pode mudar só a resposta do uso de imagem. */
+export const canChangeImageConsent = (item: FamilyCatechesisItem): boolean =>
+  item.guardianConsentPending !== true && item.canAnswerConsent !== false && isOpenEnrollment(item);
+
+/** A paróquia usa a conferência por IA e esta conta responde pela matrícula: pode autorizar ou retirar. */
+export const canAnswerAiDocCheck = (item: FamilyCatechesisItem): boolean =>
+  item.aiDocCheckAvailable === true && item.canAnswerConsent === true && isOpenEnrollment(item);
+
+/** Inscrição ainda não aprovada: a família pode cancelar. */
+export const canCancelApplication = (item: FamilyCatechesisItem): boolean =>
+  item.status === 'PENDING_APPROVAL' || item.status === 'WAITLISTED';
 
 /** Última resposta de termo enviada — o Início usa para recarregar o aviso. */
 let familyCatechesisChangedAt = 0;
@@ -199,11 +240,33 @@ export const getFamilyCatechesisChangedAt = (): number => familyCatechesisChange
  */
 export const recordCatechesisConsent = async (
   enrollmentId: string,
-  dto: { consentGiven: true; imageConsent: boolean },
+  /**
+   * Sem consentGiven = só muda a resposta de imagem (termo já aceito).
+   * birthDate (AAAA-MM-DD): só quando consentNeedsBirthDate — o adulto informa o próprio nascimento.
+   */
+  dto: { consentGiven?: true; imageConsent: boolean; birthDate?: string },
 ): Promise<void> => {
   try {
     await api.patch(`/catechesis/enrollments/${enrollmentId}/consent`, dto);
     familyCatechesisChangedAt = Date.now();
+  } catch (error) {
+    throw new Error(getErrorMessage(error));
+  }
+};
+
+/** Autoriza (true) ou retira (false) a leitura dos documentos por IA; retirar vale para os próximos envios. */
+export const setCatechesisAiDocCheckConsent = async (enrollmentId: string, consent: boolean): Promise<void> => {
+  try {
+    await api.patch(`/catechesis/enrollments/${enrollmentId}/consent`, { aiDocCheckConsent: consent });
+  } catch (error) {
+    throw new Error(getErrorMessage(error));
+  }
+};
+
+/** A família cancela a inscrição que ainda aguarda aprovação ou está na fila (a equipe é avisada). */
+export const cancelCatechesisApplication = async (enrollmentId: string): Promise<void> => {
+  try {
+    await api.patch(`/catechesis/enrollments/${enrollmentId}/cancel`, {});
   } catch (error) {
     throw new Error(getErrorMessage(error));
   }
@@ -310,6 +373,96 @@ export const markSessionAttendance = async (
   }
 };
 
+// ============================================
+// ENVIO DE ARQUIVO (documento da matrícula e atestado)
+// ============================================
+
+/** Mesmos limites do servidor: 8 MB e só JPG, PNG, WebP ou PDF */
+export const UPLOAD_MAX_BYTES = 8 * 1024 * 1024;
+export const UPLOAD_ACCEPTED_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+/** Foto de 4–8 MB no 4G fraco passa dos 30 s do padrão da API */
+const UPLOAD_TIMEOUT_MS = 120000;
+
+const normalizeMime = (mimeType?: string | null) => {
+  const type = (mimeType ?? '').toLowerCase();
+  return type === 'image/jpg' ? 'image/jpeg' : type;
+};
+
+/**
+ * Confere o arquivo ANTES de subir (o servidor só recusaria depois do envio).
+ * Devolve o motivo da recusa em português, ou null quando pode enviar.
+ */
+export const uploadProblem = (asset: { mimeType?: string | null; size?: number | null }): string | null => {
+  if (asset.size && asset.size > UPLOAD_MAX_BYTES) {
+    return 'O arquivo passa de 8 MB. Tire outra foto ou escolha um arquivo menor.';
+  }
+  const type = normalizeMime(asset.mimeType);
+  if (type && !UPLOAD_ACCEPTED_TYPES.includes(type)) {
+    return 'Formato não aceito. Envie uma foto (JPG, PNG ou WebP) ou um arquivo PDF.';
+  }
+  return null;
+};
+
+export type UploadAsset = { uri: string; mimeType?: string | null; fileName?: string | null };
+export type UploadSource = 'camera' | 'gallery' | 'file';
+
+/**
+ * Abre câmera, galeria ou seletor de arquivo e devolve o arquivo pronto para
+ * enviar (null = cancelou ou foi recusado; o aviso já foi mostrado). A galeria
+ * pede a versão "compatível": o iPhone entrega JPG em vez de HEIC, que o
+ * servidor não aceita.
+ */
+export const pickUploadAsset = async (source: UploadSource, baseName: string): Promise<UploadAsset | null> => {
+  let picked: UploadAsset & { size?: number | null };
+  if (source === 'file') {
+    const result = await DocumentPicker.getDocumentAsync({ type: UPLOAD_ACCEPTED_TYPES, copyToCacheDirectory: true });
+    if (result.canceled || !result.assets?.length) return null;
+    const asset = result.assets[0];
+    picked = {
+      uri: asset.uri,
+      mimeType: asset.mimeType ?? 'application/pdf',
+      fileName: asset.name ?? `${baseName}.pdf`,
+      size: asset.size,
+    };
+  } else {
+    const permission =
+      source === 'camera'
+        ? await ImagePicker.requestCameraPermissionsAsync()
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!permission.granted) {
+      Alert.alert(
+        'Permissão',
+        source === 'camera'
+          ? 'Autorize o uso da câmera para fotografar o documento.'
+          : 'Autorize o acesso às fotos para escolher o documento.',
+      );
+      return null;
+    }
+    const result =
+      source === 'camera'
+        ? await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], quality: 0.5 })
+        : await ImagePicker.launchImageLibraryAsync({
+            mediaTypes: ['images'],
+            quality: 0.5,
+            preferredAssetRepresentationMode: ImagePicker.UIImagePickerPreferredAssetRepresentationMode.Compatible,
+          });
+    if (result.canceled || !result.assets?.length) return null;
+    const asset = result.assets[0];
+    picked = {
+      uri: asset.uri,
+      mimeType: asset.mimeType,
+      fileName: asset.fileName ?? `${baseName}.jpg`,
+      size: asset.fileSize,
+    };
+  }
+  const problem = uploadProblem(picked);
+  if (problem) {
+    Alert.alert('Arquivo não enviado', problem);
+    return null;
+  }
+  return { uri: picked.uri, mimeType: picked.mimeType, fileName: picked.fileName };
+};
+
 /** Anexa o atestado à falta — a marcação vira falta justificada na hora. */
 export const attachAbsenceCertificate = async (
   sessionId: string,
@@ -320,11 +473,12 @@ export const attachAbsenceCertificate = async (
     const form = new FormData();
     form.append('file', {
       uri: asset.uri,
-      type: asset.mimeType ?? 'image/jpeg',
+      type: normalizeMime(asset.mimeType) || 'image/jpeg',
       name: asset.fileName ?? 'atestado.jpg',
     } as any);
     await api.post(`/catechesis/sessions/${sessionId}/attendance/${enrollmentId}/certificate`, form, {
       headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: UPLOAD_TIMEOUT_MS,
     });
   } catch (error) {
     throw new Error(getErrorMessage(error));
@@ -377,6 +531,8 @@ export interface CatechesisOpenClass {
   /** OPEN = tem vaga · WAITLIST = cheia com fila de espera · FULL_CLOSED = cheia e bloqueada */
   acceptingMode?: 'OPEN' | 'WAITLIST' | 'FULL_CLOSED';
   waitlistCount?: number;
+  /** A paróquia ligou a conferência por IA: a inscrição oferece a autorização (servidor antigo não manda) */
+  aiDocCheckAvailable?: boolean;
 }
 
 export interface MyDependent {
@@ -417,7 +573,14 @@ export const applyCatechesis = async (dto: {
   consentGiven: boolean;
   /** Uso de imagem: true autoriza, false nega (resposta explícita do responsável) */
   imageConsent?: boolean;
-}): Promise<{ id: string; status?: string }> => {
+  /** Leitura dos documentos por IA — só quando a turma traz aiDocCheckAvailable (servidor antigo recusaria o campo) */
+  aiDocCheckConsent?: boolean;
+}): Promise<{
+  id: string;
+  status?: string;
+  /** true = o aceite e a imagem enviados não valem: o termo fica para o responsável ou a equipe */
+  consentPendingGuardian?: boolean;
+}> => {
   try {
     const { data } = await api.post('/catechesis/apply', dto);
     return data;
@@ -577,6 +740,8 @@ export interface AppNotification {
   title: string;
   body: string;
   createdAt: string;
+  /** Carga do push (ex.: data.kind) — servidor antigo não manda */
+  data?: Record<string, unknown> | null;
 }
 
 /** Histórico de avisos recebidos (para reler o que chegou por push). */
@@ -661,11 +826,12 @@ export const submitCatechesisDocument = async (
     form.append('kind', kind);
     form.append('file', {
       uri: asset.uri,
-      type: asset.mimeType ?? 'image/jpeg',
+      type: normalizeMime(asset.mimeType) || 'image/jpeg',
       name: asset.fileName ?? 'documento.jpg',
     } as any);
     await api.post(`/catechesis/enrollments/${enrollmentId}/documents`, form, {
       headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: UPLOAD_TIMEOUT_MS,
     });
   } catch (error) {
     throw new Error(getErrorMessage(error));
@@ -817,6 +983,8 @@ export interface CatechesisChatThread {
   student: string;
   className: string;
   canWrite: boolean;
+  /** Família: esta conta silenciou os avisos da conversa (equipe: sempre false; servidor antigo não manda) */
+  muted?: boolean;
   messages: CatechesisChatMessage[];
 }
 
@@ -833,6 +1001,32 @@ export const getEnrollmentMessages = async (enrollmentId: string): Promise<Catec
 export const sendEnrollmentMessage = async (enrollmentId: string, body: string): Promise<CatechesisChatMessage> => {
   try {
     const { data } = await api.post(`/catechesis/enrollments/${enrollmentId}/messages`, { body });
+    return data;
+  } catch (error) {
+    throw new Error(getErrorMessage(error));
+  }
+};
+
+/** Denuncia uma mensagem recebida do outro lado (avisa a coordenação e a plataforma). */
+export const reportEnrollmentMessage = async (
+  messageId: string,
+  reason?: string,
+): Promise<{ reported: boolean; alreadyReported: boolean }> => {
+  try {
+    const { data } = await api.post(`/catechesis/messages/${messageId}/report`, reason ? { reason } : {});
+    return data;
+  } catch (error) {
+    throw new Error(getErrorMessage(error));
+  }
+};
+
+/** Família: silencia (ou volta a receber) os avisos no celular desta conversa; as mensagens continuam chegando. */
+export const setEnrollmentMessagesMuted = async (
+  enrollmentId: string,
+  muted: boolean,
+): Promise<{ enrollmentId: string; muted: boolean }> => {
+  try {
+    const { data } = await api.put(`/catechesis/enrollments/${enrollmentId}/messages/mute`, { muted });
     return data;
   } catch (error) {
     throw new Error(getErrorMessage(error));
@@ -859,6 +1053,8 @@ export const getClassConversations = async (classId: string): Promise<ClassConve
 /**
  * Turmas da comunidade (coordenação): quem coordena mas não é catequista de
  * nenhuma turma ainda consegue abrir as turmas para aprovar/conversar.
+ * Falha da lista sobe para a tela (sem rede não pode virar "nenhuma turma");
+ * só o panorama de pendências cai para vazio.
  */
 export const getCommunityCatechesisClasses = async (): Promise<MyCatechesisClass[]> => {
   try {
@@ -897,7 +1093,7 @@ export const getCommunityCatechesisClasses = async (): Promise<MyCatechesisClass
         feesPendingCount: pend?.feesPendingCount ?? 0,
       };
     });
-  } catch {
-    return [];
+  } catch (error) {
+    throw new Error(getErrorMessage(error));
   }
 };

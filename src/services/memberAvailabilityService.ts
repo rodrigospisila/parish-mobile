@@ -50,12 +50,10 @@ export const getMyAvailability = async (): Promise<MemberAvailabilityResponse> =
     };
   }
 
-  try {
-    const response = await api.get<MemberAvailabilityResponse>('/members/me/availability');
-    return response.data;
-  } catch (error) {
-    throw new Error(getErrorMessage(error));
-  }
+  // Sem try/catch: o erro original (com o status) chega à tela, que separa
+  // falha de rede, plano e servidor em vez de mostrar "sem cadastro"
+  const response = await api.get<MemberAvailabilityResponse>('/members/me/availability');
+  return response.data;
 };
 
 export const updateMyAvailability = async (

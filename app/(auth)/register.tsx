@@ -1,6 +1,7 @@
-import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import { Stack, useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import React, { useRef, useState } from 'react';
-import { Keyboard, Linking, StyleSheet, Text, TextInput, View } from 'react-native';
+import { AccessibilityInfo, Alert, Keyboard, Linking, StyleSheet, Text, TextInput, View } from 'react-native';
+import { usePreventRemove } from '@react-navigation/native';
 import { FontAwesome5 } from '@expo/vector-icons';
 import { useAuth } from '../../src/context/AuthContext';
 import {
@@ -25,11 +26,14 @@ function maskPhone(digits: string): string {
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+type FieldKey = 'name' | 'email' | 'password';
+
 /** Passo 3 do cadastro: nome, e-mail, senha e aceite dos termos (LGPD) */
 export default function RegisterScreen() {
   const { register } = useAuth();
   const { colors, isDark } = useAuthPalette();
   const router = useRouter();
+  const navigation = useNavigation();
   const { phone, verifiedPhoneToken } = useLocalSearchParams<{
     phone: string;
     verifiedPhoneToken: string;
@@ -45,41 +49,70 @@ export default function RegisterScreen() {
   const [termsMissing, setTermsMissing] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMessage, showError, clearError] = useAnnouncedError();
+  // Erro de preenchimento fica embaixo do próprio campo: a caixa do rodapé some
+  // atrás do teclado quando o foco sobe para o campo
+  const [fieldErrors, setFieldErrors] = useState<Partial<Record<FieldKey, string>>>({});
   // E-mail já cadastrado: oferece recuperar a senha em vez de criar outra conta
   const [emailTaken, setEmailTaken] = useState(false);
+  // Cadastro enviado: a saída desta tela (o layout leva ao app) não pede confirmação
+  const leavingAfterRegister = useRef(false);
+
+  // Voltar (botão, gesto ou voltar do Android) apagaria o que foi digitado e o
+  // celular confirmado (o código do SMS só vale uma vez): confirma antes
+  const hasTyped = !!(name.trim() || email.trim() || password);
+  usePreventRemove(hasTyped, ({ data }) => {
+    if (leavingAfterRegister.current) {
+      navigation.dispatch(data.action);
+      return;
+    }
+    Alert.alert(
+      'Sair do cadastro?',
+      'O que você preencheu nesta tela será perdido.',
+      [
+        { text: 'Continuar o cadastro', style: 'cancel' },
+        { text: 'Sair', style: 'destructive', onPress: () => navigation.dispatch(data.action) },
+      ],
+      { cancelable: true },
+    );
+  });
 
   const goToLogin = () => router.dismissTo('/(auth)/login');
 
-  const onEdit = <T,>(setter: (value: T) => void) => (value: T) => {
+  const onEdit = <T,>(setter: (value: T) => void, field?: FieldKey) => (value: T) => {
     setter(value);
     if (errorMessage) clearError();
+    if (field && fieldErrors[field]) setFieldErrors((current) => ({ ...current, [field]: undefined }));
+  };
+
+  const showFieldError = (field: FieldKey, message: string, ref: React.RefObject<TextInput | null>) => {
+    setFieldErrors({ [field]: message });
+    AccessibilityInfo.announceForAccessibility(message);
+    ref.current?.focus();
   };
 
   const handleRegister = async () => {
     const cleanName = name.trim();
     const cleanEmail = email.trim();
     setEmailTaken(false);
+    clearError();
 
     if (!cleanName) {
-      showError('Digite o seu nome completo.');
-      nameRef.current?.focus();
+      showFieldError('name', 'Digite o seu nome completo.', nameRef);
       return;
     }
     if (!cleanEmail) {
-      showError('Digite o seu e-mail.');
-      emailRef.current?.focus();
+      showFieldError('email', 'Digite o seu e-mail.', emailRef);
       return;
     }
     if (!EMAIL_PATTERN.test(cleanEmail)) {
-      showError('Confira o e-mail: ele precisa ter @ e ponto, por exemplo maria@gmail.com.');
-      emailRef.current?.focus();
+      showFieldError('email', 'Confira o e-mail: ele precisa ter @ e ponto, por exemplo maria@gmail.com.', emailRef);
       return;
     }
     if (password.length < 8) {
-      showError('A senha precisa ter pelo menos 8 caracteres.');
-      passwordRef.current?.focus();
+      showFieldError('password', 'A senha precisa ter pelo menos 8 caracteres.', passwordRef);
       return;
     }
+    setFieldErrors({});
     if (!acceptedTerms) {
       setTermsMissing(true);
       showError('Para criar a conta, marque que você leu e aceita os Termos de uso e a Política de Privacidade.');
@@ -90,6 +123,7 @@ export default function RegisterScreen() {
     Keyboard.dismiss();
     clearError();
     setLoading(true);
+    leavingAfterRegister.current = true;
     try {
       await register({
         name: cleanName,
@@ -107,6 +141,7 @@ export default function RegisterScreen() {
     } catch (error: any) {
       // Mostra a mensagem real do servidor (ex.: "Email já cadastrado");
       // a frase de conexão fica só para quando o servidor não respondeu
+      leavingAfterRegister.current = false;
       setEmailTaken(error?.status === 409);
       showError(authErrorMessage(error, 'Não foi possível completar o cadastro. Tente novamente.'));
     } finally {
@@ -145,7 +180,8 @@ export default function RegisterScreen() {
           submitBehavior="submit"
           onSubmitEditing={() => emailRef.current?.focus()}
           value={name}
-          onChangeText={onEdit(setName)}
+          onChangeText={onEdit(setName, 'name')}
+          error={fieldErrors.name}
           editable={!loading}
         />
 
@@ -164,7 +200,8 @@ export default function RegisterScreen() {
           submitBehavior="submit"
           onSubmitEditing={() => passwordRef.current?.focus()}
           value={email}
-          onChangeText={onEdit(setEmail)}
+          onChangeText={onEdit(setEmail, 'email')}
+          error={fieldErrors.email}
           editable={!loading}
         />
 
@@ -181,7 +218,8 @@ export default function RegisterScreen() {
           textContentType="newPassword"
           returnKeyType="done"
           value={password}
-          onChangeText={onEdit(setPassword)}
+          onChangeText={onEdit(setPassword, 'password')}
+          error={fieldErrors.password}
           editable={!loading}
         />
 

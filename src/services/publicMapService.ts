@@ -316,21 +316,22 @@ export const getMapArea = async (
     if (axios.isCancel(error) || (error as any)?.name === 'CanceledError' || signal?.aborted) {
       throw new MapRequestCanceled();
     }
-    throw new Error(getErrorMessage(error));
+    // `cause` guarda o erro original: a tela distingue "sem conexão" de "servidor"
+    throw Object.assign(new Error(getErrorMessage(error)), { cause: error });
   }
 };
 
 // ---------- Comunidade ----------
 
+/**
+ * Relança o erro ORIGINAL: a página da comunidade escolhe o texto (sem
+ * internet × servidor × não encontrada) e a faixa da cópia salva também.
+ */
 export const getPublicCommunity = async (id: string): Promise<PublicCommunity> => {
-  try {
-    const { data } = await api.get<PublicCommunity>(`/public/communities/${encodeURIComponent(id)}`, {
-      params: LIVE_PARAM,
-    });
-    return data;
-  } catch (error) {
-    throw new Error(getErrorMessage(error));
-  }
+  const { data } = await api.get<PublicCommunity>(`/public/communities/${encodeURIComponent(id)}`, {
+    params: LIVE_PARAM,
+  });
+  return data;
 };
 
 // ---------- Sugestão de correção (exige login) ----------

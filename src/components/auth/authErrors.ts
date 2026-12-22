@@ -34,7 +34,11 @@ export const authErrorMessage = (error: any, fallback: string): string => {
   const status: number | undefined = typeof error?.status === 'number' ? error.status : undefined;
   const raw: string = typeof error?.message === 'string' ? error.message : '';
   if (status === 0) return NO_CONNECTION_MESSAGE;
-  if (status === 429) return rateLimitMessage(error?.retryAfter);
+  if (status === 429) {
+    // Mensagem própria do servidor (ex.: "Use o último código recebido por SMS…")
+    // ajuda mais que a genérica; a genérica e a do servidor antigo (em inglês) não
+    return raw && !/^muitas tentativas|too many|throttler/i.test(raw) ? raw : rateLimitMessage(error?.retryAfter);
+  }
   if (status !== undefined && status >= 500) {
     return 'O servidor está com um problema agora. Tente de novo em instantes.';
   }

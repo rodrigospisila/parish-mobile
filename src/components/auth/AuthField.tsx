@@ -24,6 +24,8 @@ export type AuthFieldProps = TextInputProps & {
   secureToggle?: boolean;
   /** Dica curta abaixo do campo (ex.: "Pelo menos 8 letras ou números") */
   hint?: string;
+  /** Erro deste campo: borda vermelha e o texto abaixo do campo, no lugar da dica */
+  error?: string;
   /** Estilo do bloco externo (rótulo + campo + dica) */
   containerStyle?: StyleProp<ViewStyle>;
 };
@@ -36,6 +38,7 @@ export function AuthField({
   inputRef,
   secureToggle = false,
   hint,
+  error,
   containerStyle,
   style,
   onFocus,
@@ -54,7 +57,7 @@ export function AuthField({
       <Text style={styles.label} importantForAccessibility="no" accessibilityElementsHidden>
         {label}
       </Text>
-      <View style={[styles.box, focused && styles.boxFocused]}>
+      <View style={[styles.box, focused && styles.boxFocused, !!error && styles.boxError]}>
         <FontAwesome5
           name={icon}
           size={15}
@@ -67,7 +70,7 @@ export function AuthField({
           style={[styles.input, style]}
           placeholderTextColor={palette.placeholder}
           accessibilityLabel={label}
-          accessibilityHint={hint}
+          accessibilityHint={error || hint}
           secureTextEntry={secureToggle ? !showSecret : secureTextEntry}
           onFocus={(e) => {
             setFocused(true);
@@ -92,11 +95,15 @@ export function AuthField({
         )}
         {right}
       </View>
-      {!!hint && (
+      {error ? (
+        <Text style={styles.error} importantForAccessibility="no" accessibilityElementsHidden>
+          {error}
+        </Text>
+      ) : hint ? (
         <Text style={styles.hint} importantForAccessibility="no" accessibilityElementsHidden>
           {hint}
         </Text>
-      )}
+      ) : null}
     </View>
   );
 }
@@ -127,6 +134,10 @@ const fieldStyles = (colors: AuthColors, palette: AuthPalette) =>
       borderWidth: 2,
       backgroundColor: colors.card,
     },
+    boxError: {
+      borderColor: palette.error,
+      borderWidth: 2,
+    },
     icon: {
       width: 20,
       marginRight: 10,
@@ -146,6 +157,13 @@ const fieldStyles = (colors: AuthColors, palette: AuthPalette) =>
       fontSize: 14,
       lineHeight: 19,
       color: colors.textSecondary,
+      marginTop: 6,
+    },
+    error: {
+      fontSize: 14,
+      lineHeight: 19,
+      fontWeight: '600',
+      color: palette.error,
       marginTop: 6,
     },
   });

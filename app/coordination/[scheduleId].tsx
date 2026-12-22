@@ -1,9 +1,9 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
   ActivityIndicator,
   Alert,
   Linking,
-  Modal,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -15,11 +15,24 @@ import {
 // SafeAreaView da safe-area-context: o do react-native só vale no iOS (no Android
 // com edge-to-edge o topo ficava sob o relógio/bateria)
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import axios from 'axios';
+import { useLocalSearchParams } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { useColors } from '../../src/context/ThemeContext';
 import { usePlanLock } from '../../src/context/EntitlementsContext';
 import { PlanLockedScreen } from '../../src/components/PlanLockedState';
+import {
+  Button,
+  Checkbox,
+  Chip,
+  ErrorState,
+  HIT_SLOP,
+  MIN_TOUCH,
+  Notice,
+  ScreenHeader,
+  Sheet,
+  describeLoadError,
+} from '../../src/components/ui';
 import {
   CandidateRecommendationLevel,
   CoordinatorScheduleAssignment,
@@ -29,6 +42,7 @@ import {
   ScheduleCandidatesResponse,
   ScheduleStatus,
   checkInCoordinatorAssignment,
+  confirmCoordinatorAssignment,
   createScheduleAssignment,
   generateScheduleRotation,
   getCoordinatorScheduleDetail,
@@ -40,6 +54,7 @@ import {
   updateSchedulePastorals,
   updateScheduleStatus,
 } from '../../src/services/coordinatorService';
+import { scheduleStartDate, scheduleWhenLabel } from '../../src/services/scheduleService';
 import { formatToBrazilianDate } from '../../src/utils/dateUtils';
 
 type CandidateFilter = 'all' | CandidateRecommendationLevel;
@@ -58,6 +73,10 @@ const whatsappUrl = (phone: string) => {
   const full = digits.startsWith('55') && digits.length >= 12 ? digits : `55${digits}`;
   return `https://wa.me/${full}`;
 };
+
+/** Busca por nome sem diferenciar acento nem maiúscula. */
+const normalizeName = (value: string) =>
+  value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
 /** Confirma conflito global ("já escalado em outra escala") via Alert. */
 const confirmGlobalConflict = (error: unknown): Promise<boolean> =>
@@ -80,7 +99,6 @@ export default function CoordinationScheduleDetailScreen() {
     onRecheck: () => reloadOnRecheck.current(),
   });
   const colors = useColors();
-  const router = useRouter();
   const params = useLocalSearchParams<{ scheduleId: string | string[] }>();
   const scheduleId = Array.isArray(params.scheduleId) ? params.scheduleId[0] : params.scheduleId;
   const [schedule, setSchedule] = useState<CoordinatorScheduleDetail | null>(null);
@@ -91,9 +109,16 @@ export default function CoordinationScheduleDetailScreen() {
   const [addRole, setAddRole] = useState('');
   const [isPickerVisible, setIsPickerVisible] = useState(false);
   const [candidateFilter, setCandidateFilter] = useState<CandidateFilter>('RECOMMENDED');
+  const [candidateSearch, setCandidateSearch] = useState('');
+  // Ao abrir o seletor: se não houver ninguém "Pronto", mostra "Todos"
+  const autoFilterPending = useRef(false);
+  // Retorno na própria folha depois de escalar (ela continua aberta)
+  const [addedNote, setAddedNote] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isCandidatesLoading, setIsCandidatesLoading] = useState(false);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [candidatesError, setCandidatesError] = useState<unknown>(null);
   const [actionAssignmentId, setActionAssignmentId] = useState<string | null>(null);
   const [pickingMemberId, setPickingMemberId] = useState<string | null>(null);
   const [isNotifyModalVisible, setIsNotifyModalVisible] = useState(false);
@@ -128,10 +153,14 @@ export default function CoordinationScheduleDetailScreen() {
     try {
       const data = await getCoordinatorScheduleDetail(scheduleId);
       setSchedule(data);
+      setLoadError(null);
       trackPlan(null);
     } catch (error) {
-      if (!trackPlan(error)) console.error('Erro ao carregar detalhe da escala:', error);
-      setSchedule(null);
+      // Mantém a escala já carregada; a tela mostra o aviso de falha
+      if (!trackPlan(error)) {
+        console.error('Erro ao carregar detalhe da escala:', error);
+        setLoadError(error);
+      }
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
@@ -145,17 +174,24 @@ export default function CoordinationScheduleDetailScreen() {
     }, [loadSchedule]),
   );
 
-  const loadCandidates = useCallback(async () => {
+  const loadCandidates = useCallback(async (silent = false) => {
     if (!scheduleId) return;
-    setIsCandidatesLoading(true);
+    if (!silent) {
+      setIsCandidatesLoading(true);
+      setCandidatesError(null);
+    }
     try {
       const data = await getScheduleCandidates(scheduleId);
       setCandidates(data);
+      setCandidatesError(null);
     } catch (error) {
       console.error('Erro ao carregar candidatos:', error);
-      setCandidates(null);
+      if (!silent) {
+        setCandidates(null);
+        setCandidatesError(error);
+      }
     } finally {
-      setIsCandidatesLoading(false);
+      if (!silent) setIsCandidatesLoading(false);
     }
   }, [scheduleId]);
 
@@ -165,6 +201,9 @@ export default function CoordinationScheduleDetailScreen() {
       setSelectedAssignment(assignment);
       setAddPastoralId(null);
       setCandidateFilter('RECOMMENDED');
+      setCandidateSearch('');
+      setAddedNote(null);
+      autoFilterPending.current = true;
       setIsPickerVisible(true);
       void loadCandidates();
     },
@@ -178,6 +217,9 @@ export default function CoordinationScheduleDetailScreen() {
       setAddPastoralId(pastoralId);
       setAddRole(defaultRole || '');
       setCandidateFilter('RECOMMENDED');
+      setCandidateSearch('');
+      setAddedNote(null);
+      autoFilterPending.current = true;
       setIsPickerVisible(true);
       void loadCandidates();
     },
@@ -188,9 +230,27 @@ export default function CoordinationScheduleDetailScreen() {
     setIsPickerVisible(false);
     setSelectedAssignment(null);
     setCandidates(null);
+    setCandidatesError(null);
     setAddPastoralId(null);
     setAddRole('');
+    setCandidateSearch('');
+    setAddedNote(null);
   }, []);
+
+  /** Atualiza só a linha da atribuição, sem recarregar a escala inteira. */
+  const patchAssignment = useCallback(
+    (assignmentId: string, patch: Partial<CoordinatorScheduleAssignment>) => {
+      setSchedule((prev) =>
+        prev
+          ? {
+              ...prev,
+              assignments: prev.assignments.map((a) => (a.id === assignmentId ? { ...a, ...patch } : a)),
+            }
+          : prev,
+      );
+    },
+    [],
+  );
 
   const handleCheckIn = useCallback(
     async (assignment: CoordinatorScheduleAssignment, undo = false) => {
@@ -198,31 +258,53 @@ export default function CoordinationScheduleDetailScreen() {
       try {
         if (undo) {
           await undoCheckInCoordinatorAssignment(assignment.id);
+          patchAssignment(assignment.id, { checkedIn: false, checkedInAt: undefined });
+          AccessibilityInfo.announceForAccessibility(`Presença de ${assignment.member.fullName} desfeita.`);
         } else {
+          // Quem não respondeu pelo app (Pendente): a coordenação confirma por
+          // ele(a) e registra a presença — sem isso o dia conta como falta
+          if (assignment.status === 'PENDING') {
+            await confirmCoordinatorAssignment(assignment.id);
+            patchAssignment(assignment.id, { status: 'CONFIRMED' });
+          }
           await checkInCoordinatorAssignment(assignment.id);
+          patchAssignment(assignment.id, {
+            status: 'CONFIRMED',
+            checkedIn: true,
+            checkedInAt: new Date().toISOString(),
+          });
+          AccessibilityInfo.announceForAccessibility(`Presença de ${assignment.member.fullName} registrada.`);
         }
-        await loadSchedule(true);
-        Alert.alert(
-          undo ? 'Check-in desfeito' : 'Check-in registrado',
-          undo
-            ? `Presença de ${assignment.member.fullName} foi removida.`
-            : `Presença de ${assignment.member.fullName} registrada com sucesso.`,
-        );
       } catch (error) {
-        console.error('Erro ao atualizar check-in:', error);
-        Alert.alert('Erro', 'Não foi possível atualizar o check-in. Tente novamente.');
+        Alert.alert(
+          'Erro',
+          error instanceof Error ? error.message : 'Não foi possível atualizar a presença. Tente novamente.',
+        );
       } finally {
         setActionAssignmentId(null);
       }
     },
-    [loadSchedule],
+    [patchAssignment],
+  );
+
+  /** O servidor avisa quem sai da escala, menos quem recusou e em escala cancelada ou passada. */
+  const willNotifyRemoved = useCallback(
+    (assignment: CoordinatorScheduleAssignment) => {
+      if (!schedule || assignment.status === 'DECLINED' || schedule.status === 'CANCELLED') return false;
+      const start = scheduleStartDate(schedule);
+      return !start || start.getTime() >= Date.now();
+    },
+    [schedule],
   );
 
   const handleRemove = useCallback(
     (assignment: CoordinatorScheduleAssignment) => {
       Alert.alert(
         'Remover da escala',
-        `Remover ${assignment.member.fullName} desta escala?`,
+        `Remover ${assignment.member.fullName} desta escala?` +
+          (willNotifyRemoved(assignment)
+            ? '\n\nA pessoa vai receber um aviso de que não está mais nesta escala.'
+            : ''),
         [
           { text: 'Cancelar', style: 'cancel' },
           {
@@ -243,7 +325,7 @@ export default function CoordinationScheduleDetailScreen() {
         ],
       );
     },
-    [loadSchedule],
+    [loadSchedule, willNotifyRemoved],
   );
 
   const handleReplace = useCallback(
@@ -253,13 +335,16 @@ export default function CoordinationScheduleDetailScreen() {
       }
 
       const previousName = selectedAssignment.member.fullName;
+      const notifiedText = willNotifyRemoved(selectedAssignment)
+        ? `\n\n${previousName} vai receber um aviso de que não está mais nesta escala.`
+        : '';
       setPickingMemberId(memberId);
       const doReplace = async (override: boolean) => {
         const result = await replaceCoordinatorAssignment(selectedAssignment.id, memberId, override);
         const newName = (result as any)?.member?.fullName || 'novo membro';
         closePicker();
         await loadSchedule(true);
-        Alert.alert('Substituição realizada', `${previousName} foi substituído(a) por ${newName}.`);
+        Alert.alert('Substituição realizada', `${previousName} foi substituído(a) por ${newName}.${notifiedText}`);
       };
       try {
         await doReplace(false);
@@ -283,7 +368,7 @@ export default function CoordinationScheduleDetailScreen() {
         setPickingMemberId(null);
       }
     },
-    [closePicker, loadSchedule, selectedAssignment],
+    [closePicker, loadSchedule, selectedAssignment, willNotifyRemoved],
   );
 
   /** Regra "casais servem juntos" da pastoral (fonte: pastorais da escala). */
@@ -351,9 +436,13 @@ export default function CoordinationScheduleDetailScreen() {
           : null;
       const ruleOn = coupleRuleFor(addPastoralId);
 
+      // A folha continua aberta (com a função preenchida) para escalar a próxima pessoa
       const finish = async () => {
-        closePicker();
-        await loadSchedule(true);
+        await Promise.all([loadSchedule(true), loadCandidates(true)]);
+      };
+      const showAdded = (text: string) => {
+        setAddedNote(text);
+        AccessibilityInfo.announceForAccessibility(text);
       };
 
       setPickingMemberId(member.id);
@@ -390,10 +479,7 @@ export default function CoordinationScheduleDetailScreen() {
                     try {
                       await assignMember(member, role, addPastoralId);
                       await assignMember(spouse, role, addPastoralId);
-                      Alert.alert(
-                        'Casal escalado',
-                        `💍 ${member.fullName} e ${spouse.fullName} escalados juntos.`,
-                      );
+                      showAdded(`${member.fullName} e ${spouse.fullName} entraram juntos como ${role}.`);
                       await finish();
                     } catch (error) {
                       Alert.alert('Erro', error instanceof Error ? error.message : 'Tente novamente.');
@@ -420,7 +506,7 @@ export default function CoordinationScheduleDetailScreen() {
         }
 
         await assignMember(member, role, addPastoralId);
-        Alert.alert('Membro escalado', `${member.fullName} entrou na escala como ${role}.`);
+        showAdded(`${member.fullName} entrou na escala como ${role}.`);
         await finish();
       } catch (error) {
         Alert.alert('Erro', error instanceof Error ? error.message : 'Tente novamente.');
@@ -428,7 +514,7 @@ export default function CoordinationScheduleDetailScreen() {
         setPickingMemberId(null);
       }
     },
-    [addPastoralId, addRole, assignMember, candidates, closePicker, coupleRuleFor, loadSchedule, schedule, scheduleId],
+    [addPastoralId, addRole, assignMember, candidates, coupleRuleFor, loadCandidates, loadSchedule, schedule, scheduleId],
   );
 
   /** 💍 Escala o cônjuge do membro em 1 toque (mesma pastoral e função). */
@@ -467,17 +553,63 @@ export default function CoordinationScheduleDetailScreen() {
   );
 
   const handleStatusChange = useCallback(
-    async (status: ScheduleStatus) => {
+    (status: ScheduleStatus) => {
       if (!scheduleId || !schedule || schedule.status === status) return;
-      setIsSavingStatus(true);
-      try {
-        await updateScheduleStatus(scheduleId, status);
-        await loadSchedule(true);
-      } catch (error) {
-        Alert.alert('Erro', error instanceof Error ? error.message : 'Tente novamente.');
-      } finally {
-        setIsSavingStatus(false);
+      const label = STATUS_OPTIONS.find((option) => option.value === status)?.label ?? status;
+      const wasCancelled = schedule.status === 'CANCELLED';
+      // Cancelar e reabrir mandam aviso à equipe (menos a quem recusou)
+      const team = schedule.assignments.filter((a) => a.status !== 'DECLINED').length;
+      const teamText =
+        team === 0 ? '' : team === 1 ? 'A pessoa escalada' : `As ${team} pessoas escaladas`;
+
+      const save = async () => {
+        setIsSavingStatus(true);
+        try {
+          await updateScheduleStatus(scheduleId, status);
+          await loadSchedule(true);
+          if (status === 'CANCELLED') {
+            Alert.alert('Escala cancelada', team > 0 ? 'A equipe recebeu o aviso de cancelamento.' : undefined);
+          } else if (wasCancelled) {
+            Alert.alert('Escala reaberta', team > 0 ? 'A equipe recebeu o aviso de que a escala vale de novo.' : undefined);
+          } else {
+            AccessibilityInfo.announceForAccessibility(`Situação da escala: ${label}.`);
+          }
+        } catch (error) {
+          Alert.alert('Erro', error instanceof Error ? error.message : 'Tente novamente.');
+        } finally {
+          setIsSavingStatus(false);
+        }
+      };
+
+      if (status === 'CANCELLED') {
+        Alert.alert(
+          'Cancelar esta escala?',
+          team > 0
+            ? `${teamText} ${team === 1 ? 'vai receber' : 'vão receber'} um aviso de que a escala foi cancelada.`
+            : 'Ninguém está escalado ainda.',
+          [
+            { text: 'Voltar', style: 'cancel' },
+            { text: 'Cancelar escala', style: 'destructive', onPress: () => void save() },
+          ],
+          { cancelable: true },
+        );
+        return;
       }
+      if (wasCancelled) {
+        Alert.alert(
+          `Reabrir a escala como "${label}"?`,
+          team > 0
+            ? `${teamText} ${team === 1 ? 'vai receber' : 'vão receber'} um aviso de que a escala vale de novo.`
+            : 'A escala deixa de estar cancelada.',
+          [
+            { text: 'Voltar', style: 'cancel' },
+            { text: 'Reabrir escala', onPress: () => void save() },
+          ],
+          { cancelable: true },
+        );
+        return;
+      }
+      void save();
     },
     [loadSchedule, schedule, scheduleId],
   );
@@ -555,7 +687,11 @@ export default function CoordinationScheduleDetailScreen() {
   }, [loadSchedule, scheduleId, slotsDraft]);
 
   const handleSendNotifyTeam = useCallback(async () => {
-    if (!scheduleId || !notifyMessage.trim()) {
+    if (!scheduleId) {
+      return;
+    }
+    if (!notifyMessage.trim()) {
+      Alert.alert('Escreva o aviso', 'Digite a mensagem que a equipe vai receber.');
       return;
     }
 
@@ -628,7 +764,8 @@ export default function CoordinationScheduleDetailScreen() {
     };
   }, [schedule]);
 
-  const filteredCandidates = useMemo(() => {
+  /** Candidatos da vaga (sem o filtro de nível nem a busca). */
+  const scopedCandidates = useMemo(() => {
     if (!candidates) {
       return [];
     }
@@ -654,13 +791,37 @@ export default function CoordinationScheduleDetailScreen() {
         return false;
       }
 
-      if (candidateFilter !== 'all' && candidate.recommendation.level !== candidateFilter) {
-        return false;
-      }
-
       return true;
     });
-  }, [addPastoralId, candidateFilter, candidates, pickerMode, schedule, selectedAssignment]);
+  }, [addPastoralId, candidates, pickerMode, schedule, selectedAssignment]);
+
+  const levelCounts = useMemo(() => {
+    const counts: Record<CandidateFilter, number> = {
+      all: scopedCandidates.length,
+      RECOMMENDED: 0,
+      ATTENTION: 0,
+      CONFLICT: 0,
+    };
+    scopedCandidates.forEach((candidate) => {
+      counts[candidate.recommendation.level] += 1;
+    });
+    return counts;
+  }, [scopedCandidates]);
+
+  const filteredCandidates = useMemo(() => {
+    const query = normalizeName(candidateSearch.trim());
+    return scopedCandidates.filter(
+      (candidate) =>
+        (candidateFilter === 'all' || candidate.recommendation.level === candidateFilter) &&
+        (!query || normalizeName(candidate.fullName).includes(query)),
+    );
+  }, [candidateFilter, candidateSearch, scopedCandidates]);
+
+  useEffect(() => {
+    if (!candidates || !autoFilterPending.current) return;
+    autoFilterPending.current = false;
+    if (levelCounts.RECOMMENDED === 0 && levelCounts.all > 0) setCandidateFilter('all');
+  }, [candidates, levelCounts]);
 
   const getStatusColor = (assignment: CoordinatorScheduleAssignment) => {
     if (assignment.checkedIn) {
@@ -697,7 +858,7 @@ export default function CoordinationScheduleDetailScreen() {
   };
 
   if (planLocked) {
-    return <PlanLockedScreen title="Operação da escala" />;
+    return <PlanLockedScreen title="Escala" />;
   }
 
   if (isLoading) {
@@ -705,77 +866,95 @@ export default function CoordinationScheduleDetailScreen() {
       <SafeAreaView style={styles.safeArea}>
         <View style={styles.centerState}>
           <ActivityIndicator size="small" color={colors.primary} />
-          <Text style={styles.centerText}>Carregando operação da escala...</Text>
+          <Text style={styles.centerText}>Carregando a escala...</Text>
         </View>
       </SafeAreaView>
     );
   }
 
   if (!schedule) {
+    // Só 404 é "não encontrada"; falha de rede ou do servidor oferece tentar de novo
+    const notFound = !loadError || (axios.isAxiosError(loadError) && loadError.response?.status === 404);
     return (
       <SafeAreaView style={styles.safeArea}>
-        <View style={styles.centerState}>
-          <Text style={styles.centerTitle}>Escala não encontrada</Text>
-          <TouchableOpacity style={styles.primaryButton} onPress={() => router.back()}>
-            <Text style={styles.primaryButtonText}>Voltar</Text>
-          </TouchableOpacity>
-        </View>
+        <ScreenHeader title="Escala" />
+        {notFound ? (
+          <View style={styles.centerState}>
+            <Text style={styles.centerTitle}>Escala não encontrada</Text>
+            <Text style={styles.centerText}>Ela pode ter sido excluída.</Text>
+          </View>
+        ) : (
+          <ErrorState error={loadError} onRetry={() => void loadSchedule()} />
+        )}
       </SafeAreaView>
     );
   }
 
+  const placeLabel = schedule.event.location || schedule.event.community?.name || '';
+
   return (
     <SafeAreaView style={styles.safeArea}>
+      <ScreenHeader title="Escala" />
       <ScrollView
         style={styles.scrollView}
         refreshControl={<RefreshControl refreshing={isRefreshing} onRefresh={() => loadSchedule(true)} />}
         showsVerticalScrollIndicator={false}
       >
         <View style={styles.header}>
-          <TouchableOpacity onPress={() => router.back()}>
-            <Text style={styles.backLink}>Voltar</Text>
-          </TouchableOpacity>
-          <Text style={styles.title}>{schedule.title}</Text>
-          <Text style={styles.subtitle}>{schedule.event.title}</Text>
-          <Text style={styles.meta}>
-            {formatToBrazilianDate(schedule.date, 'dd/MM/yyyy')} às{' '}
-            {formatToBrazilianDate(schedule.date, 'HH:mm')}
-          </Text>
-          <Text style={styles.meta}>{schedule.event.location || 'Local a definir'}</Text>
+          {loadError ? (
+            <Notice
+              tone="warning"
+              message={`${describeLoadError(loadError).title}. Mostrando a escala carregada antes.`}
+              actionLabel="Tentar de novo"
+              onAction={() => void loadSchedule(true)}
+              style={styles.noticeSpacing}
+            />
+          ) : null}
+          <Text style={styles.title} accessibilityRole="header">{schedule.title}</Text>
+          {schedule.event.title && schedule.event.title !== schedule.title ? (
+            <Text style={styles.subtitle}>{schedule.event.title}</Text>
+          ) : null}
+          <Text style={styles.meta}>{scheduleWhenLabel(schedule)}</Text>
+          {placeLabel ? <Text style={styles.meta}>{placeLabel}</Text> : null}
 
-          {/* Status da escala */}
+          {/* Situação da escala */}
+          <Text style={styles.statusLabel}>Situação da escala</Text>
           <View style={styles.statusRow}>
             {STATUS_OPTIONS.map((option) => (
-              <TouchableOpacity
+              <Chip
                 key={option.value}
-                style={[styles.filterChip, schedule.status === option.value && styles.filterChipActive]}
+                label={option.label}
+                selected={schedule.status === option.value}
                 disabled={isSavingStatus}
                 onPress={() => handleStatusChange(option.value)}
-              >
-                <Text
-                  style={[
-                    styles.filterChipText,
-                    schedule.status === option.value && styles.filterChipTextActive,
-                  ]}
-                >
-                  {option.label}
-                </Text>
-              </TouchableOpacity>
+              />
             ))}
           </View>
 
           {/* Ações principais */}
           <View style={styles.headerActions}>
-            <TouchableOpacity style={styles.autoFillButton} onPress={openRotation}>
+            <TouchableOpacity
+              style={styles.autoFillButton}
+              onPress={openRotation}
+              accessibilityRole="button"
+              accessibilityLabel="Preencher automático"
+            >
               <Text style={styles.autoFillButtonText}>⚡ Preencher automático</Text>
             </TouchableOpacity>
             <TouchableOpacity
               style={styles.notifyTeamButton}
               onPress={() => setIsNotifyModalVisible(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Avisar equipe"
             >
               <Text style={styles.notifyTeamButtonText}>📣 Avisar equipe</Text>
             </TouchableOpacity>
-            <TouchableOpacity style={styles.notifyTeamButton} onPress={openSlots}>
+            <TouchableOpacity
+              style={styles.notifyTeamButton}
+              onPress={openSlots}
+              accessibilityRole="button"
+              accessibilityLabel="Editar vagas por pastoral"
+            >
               <Text style={styles.notifyTeamButtonText}>✏️ Vagas</Text>
             </TouchableOpacity>
           </View>
@@ -800,7 +979,7 @@ export default function CoordinationScheduleDetailScreen() {
             </View>
             {kpis.swaps > 0 ? (
               <View style={styles.kpiItem}>
-                <Text style={[styles.kpiValue, { color: '#6d43a5' }]}>{kpis.swaps}</Text>
+                <Text style={[styles.kpiValue, { color: colors.swap }]}>{kpis.swaps}</Text>
                 <Text style={styles.kpiLabel}>🔁 Trocas</Text>
               </View>
             ) : null}
@@ -808,7 +987,7 @@ export default function CoordinationScheduleDetailScreen() {
         </View>
 
         <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Pastorais e vagas</Text>
+          <Text style={styles.sectionTitle} accessibilityRole="header">Pastorais e vagas</Text>
           <View style={styles.summaryGrid}>
             {assignmentSections.map((section) => {
               const open =
@@ -833,6 +1012,8 @@ export default function CoordinationScheduleDetailScreen() {
                     <TouchableOpacity
                       style={styles.openSlotButton}
                       onPress={() => openAddMember(section.key === 'general' ? null : section.key, section.defaultRole)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Preencher ${open} vaga${open > 1 ? 's' : ''} em aberto em ${section.title}`}
                     >
                       <Text style={styles.openSlotButtonText}>
                         ➕ Preencher {open} vaga{open > 1 ? 's' : ''} em aberto
@@ -848,7 +1029,7 @@ export default function CoordinationScheduleDetailScreen() {
         </View>
 
         <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Operação por equipe</Text>
+          <Text style={styles.sectionTitle} accessibilityRole="header">Equipe por pastoral</Text>
           <View style={styles.list}>
             {assignmentSections.map((section) => (
               <View key={section.key} style={styles.groupCard}>
@@ -860,6 +1041,8 @@ export default function CoordinationScheduleDetailScreen() {
                   <TouchableOpacity
                     style={styles.addMemberButton}
                     onPress={() => openAddMember(section.key === 'general' ? null : section.key, section.defaultRole)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Escalar membro em ${section.title}`}
                   >
                     <Text style={styles.addMemberButtonText}>➕ Escalar</Text>
                   </TouchableOpacity>
@@ -893,8 +1076,11 @@ export default function CoordinationScheduleDetailScreen() {
                             </Text>
                             {assignment.member.phone ? (
                               <TouchableOpacity
+                                style={styles.whatsappTouch}
                                 onPress={() => Linking.openURL(whatsappUrl(assignment.member.phone!))}
-                                hitSlop={6}
+                                hitSlop={HIT_SLOP}
+                                accessibilityRole="link"
+                                accessibilityLabel={`Conversar com ${assignment.member.fullName} no WhatsApp`}
                               >
                                 <Text style={styles.whatsappLink}>
                                   💬 {assignment.member.phone}
@@ -916,14 +1102,22 @@ export default function CoordinationScheduleDetailScreen() {
                         ) : null}
 
                         <View style={styles.assignmentActions}>
-                          {assignment.status === 'CONFIRMED' && !assignment.checkedIn ? (
+                          {assignment.status !== 'DECLINED' && !assignment.checkedIn ? (
                             <TouchableOpacity
                               style={styles.smallPrimaryButton}
                               onPress={() => handleCheckIn(assignment)}
                               disabled={actionAssignmentId === assignment.id}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Marcar presença de ${assignment.member.fullName}`}
+                              accessibilityHint={
+                                assignment.status === 'PENDING'
+                                  ? 'Confirma por ele ou ela e registra a presença'
+                                  : undefined
+                              }
+                              accessibilityState={{ busy: actionAssignmentId === assignment.id }}
                             >
                               <Text style={styles.smallPrimaryButtonText}>
-                                {actionAssignmentId === assignment.id ? 'Processando...' : 'Check-in'}
+                                {actionAssignmentId === assignment.id ? 'Registrando…' : 'Marcar presença'}
                               </Text>
                             </TouchableOpacity>
                           ) : null}
@@ -933,8 +1127,10 @@ export default function CoordinationScheduleDetailScreen() {
                               style={styles.smallSecondaryButton}
                               onPress={() => handleCheckIn(assignment, true)}
                               disabled={actionAssignmentId === assignment.id}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Desfazer presença de ${assignment.member.fullName}`}
                             >
-                              <Text style={styles.smallSecondaryButtonText}>Desfazer</Text>
+                              <Text style={styles.smallSecondaryButtonText}>Desfazer presença</Text>
                             </TouchableOpacity>
                           ) : null}
 
@@ -943,6 +1139,8 @@ export default function CoordinationScheduleDetailScreen() {
                               style={styles.coupleButton}
                               onPress={() => handleQuickAssignSpouse(assignment)}
                               disabled={actionAssignmentId === assignment.id}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Escalar o cônjuge de ${assignment.member.fullName}`}
                             >
                               <Text style={styles.coupleButtonText}>
                                 💍 Escalar cônjuge
@@ -956,6 +1154,8 @@ export default function CoordinationScheduleDetailScreen() {
                           <TouchableOpacity
                             style={styles.smallSecondaryButton}
                             onPress={() => openReplacement(assignment)}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Substituir ${assignment.member.fullName}`}
                           >
                             <Text style={styles.smallSecondaryButtonText}>Substituir</Text>
                           </TouchableOpacity>
@@ -964,6 +1164,8 @@ export default function CoordinationScheduleDetailScreen() {
                             style={styles.smallDangerButton}
                             onPress={() => handleRemove(assignment)}
                             disabled={actionAssignmentId === assignment.id}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Remover ${assignment.member.fullName} da escala`}
                           >
                             <Text style={styles.smallDangerButtonText}>Remover</Text>
                           </TouchableOpacity>
@@ -979,401 +1181,371 @@ export default function CoordinationScheduleDetailScreen() {
       </ScrollView>
 
       {/* Picker de candidatos: substituição OU preencher vaga */}
-      <Modal animationType="slide" transparent visible={isPickerVisible} onRequestClose={closePicker}>
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <View style={styles.modalHeaderText}>
-                <Text style={styles.modalTitle}>
-                  {pickerMode === 'replace' ? 'Substituição rápida' : 'Escalar membro'}
-                </Text>
-                <Text style={styles.modalSubtitle}>
-                  {pickerMode === 'replace'
-                    ? `${selectedAssignment?.member.fullName} • ${selectedAssignment?.role}`
-                    : 'Escolha o membro para preencher a vaga'}
-                </Text>
-              </View>
-              <TouchableOpacity onPress={closePicker}>
-                <Text style={styles.closeText}>Fechar</Text>
-              </TouchableOpacity>
-            </View>
-
-            {pickerMode === 'add' ? (
-              <TextInput
-                style={styles.roleInput}
-                placeholder="Função para esta vaga (ex.: Leitor, Cantor)"
-                placeholderTextColor={colors.textSecondary}
-                value={addRole}
-                onChangeText={setAddRole}
-                maxLength={60}
-              />
-            ) : null}
-
-            <View style={styles.filterRow}>
-              {[
-                { key: 'RECOMMENDED', label: 'Prontos' },
-                { key: 'ATTENTION', label: 'Atenção' },
-                { key: 'CONFLICT', label: 'Conflitos' },
-                { key: 'all', label: 'Todos' },
-              ].map((item) => (
-                <TouchableOpacity
-                  key={item.key}
-                  style={[
-                    styles.filterChip,
-                    candidateFilter === item.key && styles.filterChipActive,
-                  ]}
-                  onPress={() => setCandidateFilter(item.key as CandidateFilter)}
-                >
-                  <Text
-                    style={[
-                      styles.filterChipText,
-                      candidateFilter === item.key && styles.filterChipTextActive,
-                    ]}
-                  >
-                    {item.label}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-
-            <ScrollView showsVerticalScrollIndicator={false}>
-              {isCandidatesLoading ? (
-                <View style={styles.centerState}>
-                  <ActivityIndicator size="small" color={colors.primary} />
-                  <Text style={styles.centerText}>Carregando candidatos...</Text>
-                </View>
-              ) : filteredCandidates.length === 0 ? (
-                <View style={styles.centerState}>
-                  <Text style={styles.centerTitle}>Nenhum candidato disponível</Text>
-                  <Text style={styles.centerText}>
-                    Verifique o filtro ou cadastre disponibilidade dos membros.
-                  </Text>
-                </View>
-              ) : (
-                <View style={styles.candidateList}>
-                  {filteredCandidates.map((candidate) => {
-                    const spouseCandidate = candidate.spouseId
-                      ? candidates?.members.find((m) => m.id === candidate.spouseId)
-                      : null;
-                    const pastoralScope =
-                      pickerMode === 'replace'
-                        ? selectedAssignment?.communityPastoral?.id
-                        : addPastoralId;
-                    const spouseSamePastoral =
-                      spouseCandidate && pastoralScope
-                        ? spouseCandidate.pastorals.some(
-                            (p) => p.communityPastoralId === pastoralScope,
-                          )
-                        : false;
-
-                    return (
-                      <View key={candidate.id} style={styles.candidateCard}>
-                        <View style={styles.candidateHeader}>
-                          <View style={styles.candidateHeaderText}>
-                            <Text style={styles.candidateName}>
-                              {candidate.fullName}
-                              {spouseSamePastoral ? ' 💍' : ''}
-                            </Text>
-                            <Text style={styles.candidateMeta}>
-                              Score {candidate.recommendation.score} • {candidate.availability.summary[0]}
-                            </Text>
-                            {spouseSamePastoral && spouseCandidate ? (
-                              <Text style={styles.candidateCouple}>
-                                💍 Cônjuge: {spouseCandidate.fullName}
-                              </Text>
-                            ) : null}
-                          </View>
-                          <Text
-                            style={[
-                              styles.candidateBadge,
-                              candidate.recommendation.level === 'RECOMMENDED'
-                                ? { color: colors.success }
-                                : candidate.recommendation.level === 'ATTENTION'
-                                  ? { color: colors.warning }
-                                  : { color: colors.error },
-                            ]}
-                          >
-                            {candidate.recommendation.level === 'RECOMMENDED'
-                              ? 'Pronto'
-                              : candidate.recommendation.level === 'ATTENTION'
-                                ? 'Atenção'
-                                : 'Conflito'}
-                          </Text>
-                        </View>
-
-                        <Text style={styles.candidateDetail}>
-                          Próximas escalas: {candidate.load.upcoming30DaysCount} • Faltas recentes:{' '}
-                          {candidate.history.noShowCount}
-                        </Text>
-                        <Text style={styles.candidateDetail}>
-                          Confirmações: {candidate.history.respondedCount} • Presença:{' '}
-                          {Math.round(candidate.history.attendanceRate)}%
-                        </Text>
-                        {candidate.recommendation.reasons[0] ? (
-                          <Text style={styles.candidateReason}>{candidate.recommendation.reasons[0]}</Text>
-                        ) : null}
-
-                        <TouchableOpacity
-                          style={styles.primaryButton}
-                          disabled={pickingMemberId === candidate.id}
-                          onPress={() =>
-                            pickerMode === 'replace'
-                              ? handleReplace(candidate.id)
-                              : handleAdd(candidate)
-                          }
-                        >
-                          <Text style={styles.primaryButtonText}>
-                            {pickingMemberId === candidate.id
-                              ? 'Processando...'
-                              : pickerMode === 'replace'
-                                ? 'Substituir por este membro'
-                                : 'Escalar este membro'}
-                          </Text>
-                        </TouchableOpacity>
-                      </View>
-                    );
-                  })}
-                </View>
-              )}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
-      {/* ⚡ Preencher automático */}
-      <Modal
-        animationType="slide"
-        transparent
-        visible={isRotationVisible}
-        onRequestClose={() => setIsRotationVisible(false)}
+      <Sheet
+        visible={isPickerVisible}
+        onClose={closePicker}
+        title={pickerMode === 'replace' ? 'Substituição rápida' : 'Escalar membro'}
       >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <View style={styles.modalHeaderText}>
-                <Text style={styles.modalTitle}>⚡ Preencher automático</Text>
-                <Text style={styles.modalSubtitle}>
-                  Sugere membros para as vagas em aberto pelas regras do rodízio, sem alterar quem já está
-                  escalado.
-                </Text>
-              </View>
-              <TouchableOpacity onPress={() => setIsRotationVisible(false)}>
-                <Text style={styles.closeText}>Fechar</Text>
-              </TouchableOpacity>
-            </View>
+        <Text style={styles.sheetIntro}>
+          {pickerMode === 'replace'
+            ? `${selectedAssignment?.member.fullName} • ${selectedAssignment?.role}`
+            : 'Escolha o membro para preencher a vaga'}
+        </Text>
 
+        {pickerMode === 'add' ? (
+          <TextInput
+            style={styles.roleInput}
+            placeholder="Função para esta vaga (ex.: Leitor, Cantor)"
+            placeholderTextColor={colors.placeholder}
+            accessibilityLabel="Função para esta vaga"
+            value={addRole}
+            onChangeText={setAddRole}
+            maxLength={60}
+          />
+        ) : null}
+
+        {addedNote ? (
+          <Notice tone="info" icon="check-circle" message={addedNote} style={styles.noticeSpacing} />
+        ) : null}
+
+        <TextInput
+          style={styles.roleInput}
+          placeholder="Buscar por nome"
+          placeholderTextColor={colors.placeholder}
+          accessibilityLabel="Buscar membro por nome"
+          value={candidateSearch}
+          onChangeText={setCandidateSearch}
+          autoCorrect={false}
+          returnKeyType="search"
+        />
+
+        <View style={styles.filterRow}>
+          {(
+            [
+              { key: 'RECOMMENDED', label: 'Prontos' },
+              { key: 'ATTENTION', label: 'Atenção' },
+              { key: 'CONFLICT', label: 'Conflitos' },
+              { key: 'all', label: 'Todos' },
+            ] as { key: CandidateFilter; label: string }[]
+          ).map((item) => (
+            <Chip
+              key={item.key}
+              label={item.label}
+              count={candidates ? levelCounts[item.key] : undefined}
+              selected={candidateFilter === item.key}
+              onPress={() => setCandidateFilter(item.key)}
+            />
+          ))}
+        </View>
+
+        {isCandidatesLoading ? (
+          <View style={styles.centerState}>
+            <ActivityIndicator size="small" color={colors.primary} />
+            <Text style={styles.centerText}>Carregando candidatos...</Text>
+          </View>
+        ) : candidatesError ? (
+          <ErrorState compact error={candidatesError} onRetry={() => void loadCandidates()} />
+        ) : filteredCandidates.length === 0 ? (
+          <View style={styles.centerState}>
+            <Text style={styles.centerTitle}>Nenhum candidato disponível</Text>
+            <Text style={styles.centerText}>
+              {candidateSearch.trim()
+                ? 'Ninguém com esse nome neste filtro. Tente "Todos" ou outro nome.'
+                : 'Verifique o filtro ou cadastre disponibilidade dos membros.'}
+            </Text>
+          </View>
+        ) : (
+          <View style={styles.candidateList}>
+            {filteredCandidates.map((candidate) => {
+              const spouseCandidate = candidate.spouseId
+                ? candidates?.members.find((m) => m.id === candidate.spouseId)
+                : null;
+              const pastoralScope =
+                pickerMode === 'replace'
+                  ? selectedAssignment?.communityPastoral?.id
+                  : addPastoralId;
+              const spouseSamePastoral =
+                spouseCandidate && pastoralScope
+                  ? spouseCandidate.pastorals.some(
+                      (p) => p.communityPastoralId === pastoralScope,
+                    )
+                  : false;
+
+              return (
+                <View key={candidate.id} style={styles.candidateCard}>
+                  <View style={styles.candidateHeader}>
+                    <View style={styles.candidateHeaderText}>
+                      <Text style={styles.candidateName}>
+                        {candidate.fullName}
+                        {spouseSamePastoral ? ' 💍' : ''}
+                      </Text>
+                      <Text style={styles.candidateMeta}>
+                        Pontuação {candidate.recommendation.score} • {candidate.availability.summary[0]}
+                      </Text>
+                      {spouseSamePastoral && spouseCandidate ? (
+                        <Text style={styles.candidateCouple}>
+                          💍 Cônjuge: {spouseCandidate.fullName}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <Text
+                      style={[
+                        styles.candidateBadge,
+                        candidate.recommendation.level === 'RECOMMENDED'
+                          ? { color: colors.success }
+                          : candidate.recommendation.level === 'ATTENTION'
+                            ? { color: colors.warning }
+                            : { color: colors.error },
+                      ]}
+                    >
+                      {candidate.recommendation.level === 'RECOMMENDED'
+                        ? 'Pronto'
+                        : candidate.recommendation.level === 'ATTENTION'
+                          ? 'Atenção'
+                          : 'Conflito'}
+                    </Text>
+                  </View>
+
+                  <Text style={styles.candidateDetail}>
+                    Próximas escalas: {candidate.load.upcoming30DaysCount} • Faltas recentes:{' '}
+                    {candidate.history.noShowCount}
+                  </Text>
+                  <Text style={styles.candidateDetail}>
+                    Confirmações: {candidate.history.respondedCount} • Presença:{' '}
+                    {Math.round(candidate.history.attendanceRate)}%
+                  </Text>
+                  {candidate.recommendation.reasons[0] ? (
+                    <Text style={styles.candidateReason}>{candidate.recommendation.reasons[0]}</Text>
+                  ) : null}
+
+                  <TouchableOpacity
+                    style={styles.primaryButton}
+                    disabled={pickingMemberId === candidate.id}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      pickerMode === 'replace'
+                        ? `Substituir por ${candidate.fullName}`
+                        : `Escalar ${candidate.fullName}`
+                    }
+                    accessibilityState={{ busy: pickingMemberId === candidate.id }}
+                    onPress={() =>
+                      pickerMode === 'replace'
+                        ? handleReplace(candidate.id)
+                        : handleAdd(candidate)
+                    }
+                  >
+                    <Text style={styles.primaryButtonText}>
+                      {pickingMemberId === candidate.id
+                        ? 'Processando...'
+                        : pickerMode === 'replace'
+                          ? 'Substituir por este membro'
+                          : 'Escalar este membro'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              );
+            })}
+          </View>
+        )}
+      </Sheet>
+
+      {/* Preencher automático */}
+      <Sheet
+        visible={isRotationVisible}
+        onClose={() => setIsRotationVisible(false)}
+        title="Preencher automático"
+        footer={
+          <View style={styles.rotationActions}>
             <TouchableOpacity
-              style={styles.coupleToggle}
-              onPress={() => {
-                setRotationCouples((prev) => !prev);
-                setRotationPreview(null);
-              }}
+              style={styles.smallSecondaryButton}
+              disabled={isRotationLoading}
+              onPress={() => runRotation(true)}
+              accessibilityRole="button"
+              accessibilityState={{ busy: isRotationLoading }}
             >
-              <Text style={styles.coupleToggleText}>
-                {rotationCouples ? '☑' : '☐'} 💍 Escalar casais juntos (nas pastorais com a regra ativa)
+              <Text style={styles.smallSecondaryButtonText}>
+                {isRotationLoading ? 'Gerando...' : 'Gerar prévia'}
               </Text>
             </TouchableOpacity>
-
-            <ScrollView showsVerticalScrollIndicator={false} style={styles.rotationScroll}>
-              {rotationPreview ? (
-                rotationPreview.preview.map((item) => (
-                  <View key={item.scheduleId} style={styles.rotationCard}>
-                    {item.suggestions.length > 0 ? (
-                      item.suggestions.map((suggestion, index) => {
-                        const coupleTogether = suggestion.spouseId
-                          ? item.suggestions.some((s2) => s2.memberId === suggestion.spouseId)
-                          : false;
-                        return (
-                          <Text key={index} style={styles.rotationSuggestion}>
-                            • {suggestion.memberName} — {suggestion.role}
-                            {coupleTogether ? ' 💍' : ''}
-                          </Text>
-                        );
-                      })
-                    ) : item.allFilled ? (
-                      <Text style={[styles.rotationNote, { color: colors.success }]}>
-                        ✓ Todas as vagas desta escala já estão preenchidas.
-                      </Text>
-                    ) : item.noPastorals ? (
-                      <Text style={styles.rotationNote}>⚠️ Sem pastorais vinculadas a esta escala.</Text>
-                    ) : item.noSlots ? (
-                      <Text style={styles.rotationNote}>
-                        ⚠️ As pastorais estão com 0 vagas — ajuste em “✏️ Vagas”.
-                      </Text>
-                    ) : (
-                      <Text style={styles.rotationNote}>Sem candidatos elegíveis para as vagas.</Text>
-                    )}
-
-                    {(item.coupleWarnings?.length ?? 0) > 0
-                      ? item.coupleWarnings!.map((warning, index) => (
-                          <Text key={`w-${index}`} style={styles.rotationWarning}>
-                            💍 {warning}
-                          </Text>
-                        ))
-                      : null}
-                    {(item.groupWarnings?.length ?? 0) > 0
-                      ? item.groupWarnings!.map((warning, index) => (
-                          <Text key={`gw-${index}`} style={styles.rotationWarning}>
-                            🎵 {warning}
-                          </Text>
-                        ))
-                      : null}
-                    {item.gaps.length > 0 ? (
-                      <Text style={styles.rotationWarning}>
-                        ⚠️ Vagas sem candidato:{' '}
-                        {item.gaps.map((gap) => `${gap.role} (${gap.missing})`).join(', ')}
-                      </Text>
-                    ) : null}
-                  </View>
-                ))
-              ) : (
-                <Text style={styles.rotationNote}>
-                  Gere a prévia para revisar as sugestões antes de publicar.
-                </Text>
-              )}
-            </ScrollView>
-
-            <View style={styles.rotationActions}>
-              <TouchableOpacity
-                style={styles.smallSecondaryButton}
-                disabled={isRotationLoading}
-                onPress={() => runRotation(true)}
-              >
-                <Text style={styles.smallSecondaryButtonText}>
-                  {isRotationLoading ? 'Gerando...' : 'Gerar prévia'}
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.primaryButton, styles.rotationPublish]}
-                disabled={
+            <TouchableOpacity
+              style={[styles.primaryButton, styles.rotationPublish]}
+              disabled={
+                isRotationLoading ||
+                !rotationPreview ||
+                rotationPreview.preview.every((item) => item.suggestions.length === 0)
+              }
+              onPress={() => runRotation(false)}
+              accessibilityRole="button"
+              accessibilityState={{
+                disabled:
                   isRotationLoading ||
                   !rotationPreview ||
-                  rotationPreview.preview.every((item) => item.suggestions.length === 0)
-                }
-                onPress={() => runRotation(false)}
-              >
-                <Text style={styles.primaryButtonText}>Publicar atribuições</Text>
-              </TouchableOpacity>
-            </View>
+                  rotationPreview.preview.every((item) => item.suggestions.length === 0),
+              }}
+            >
+              <Text style={styles.primaryButtonText}>Publicar atribuições</Text>
+            </TouchableOpacity>
           </View>
-        </View>
-      </Modal>
+        }
+      >
+        <Text style={styles.sheetIntro}>
+          Sugere membros para as vagas em aberto pelas regras do rodízio, sem alterar quem já está
+          escalado.
+        </Text>
 
-      {/* ✏️ Vagas por pastoral */}
-      <Modal
-        animationType="slide"
-        transparent
+        <Checkbox
+          checked={rotationCouples}
+          onChange={(checked) => {
+            setRotationCouples(checked);
+            setRotationPreview(null);
+          }}
+          label="Escalar casais juntos (nas pastorais com a regra ativa)"
+        />
+
+        {rotationPreview ? (
+          rotationPreview.preview.map((item) => (
+            <View key={item.scheduleId} style={styles.rotationCard}>
+              {item.suggestions.length > 0 ? (
+                item.suggestions.map((suggestion, index) => {
+                  const coupleTogether = suggestion.spouseId
+                    ? item.suggestions.some((s2) => s2.memberId === suggestion.spouseId)
+                    : false;
+                  return (
+                    <Text key={index} style={styles.rotationSuggestion}>
+                      • {suggestion.memberName} — {suggestion.role}
+                      {coupleTogether ? ' 💍' : ''}
+                    </Text>
+                  );
+                })
+              ) : item.allFilled ? (
+                <Text style={[styles.rotationNote, { color: colors.success }]}>
+                  ✓ Todas as vagas desta escala já estão preenchidas.
+                </Text>
+              ) : item.noPastorals ? (
+                <Text style={styles.rotationNote}>⚠️ Sem pastorais vinculadas a esta escala.</Text>
+              ) : item.noSlots ? (
+                <Text style={styles.rotationNote}>
+                  ⚠️ As pastorais estão com 0 vagas — ajuste em “✏️ Vagas”.
+                </Text>
+              ) : (
+                <Text style={styles.rotationNote}>Sem candidatos elegíveis para as vagas.</Text>
+              )}
+
+              {(item.coupleWarnings?.length ?? 0) > 0
+                ? item.coupleWarnings!.map((warning, index) => (
+                    <Text key={`w-${index}`} style={styles.rotationWarning}>
+                      💍 {warning}
+                    </Text>
+                  ))
+                : null}
+              {(item.groupWarnings?.length ?? 0) > 0
+                ? item.groupWarnings!.map((warning, index) => (
+                    <Text key={`gw-${index}`} style={styles.rotationWarning}>
+                      🎵 {warning}
+                    </Text>
+                  ))
+                : null}
+              {item.gaps.length > 0 ? (
+                <Text style={styles.rotationWarning}>
+                  ⚠️ Vagas sem candidato:{' '}
+                  {item.gaps.map((gap) => `${gap.role} (${gap.missing})`).join(', ')}
+                </Text>
+              ) : null}
+            </View>
+          ))
+        ) : (
+          <Text style={styles.rotationNote}>
+            Gere a prévia para revisar as sugestões antes de publicar.
+          </Text>
+        )}
+      </Sheet>
+
+      {/* Vagas por pastoral */}
+      <Sheet
         visible={isSlotsVisible}
-        onRequestClose={() => setIsSlotsVisible(false)}
+        onClose={() => setIsSlotsVisible(false)}
+        title="Vagas por pastoral"
+        footer={
+          <Button
+            label="Salvar vagas"
+            busyLabel="Salvando…"
+            loading={isSavingSlots}
+            disabled={slotsDraft.length === 0}
+            onPress={handleSaveSlots}
+          />
+        }
       >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <View style={styles.modalHeaderText}>
-                <Text style={styles.modalTitle}>Vagas por pastoral</Text>
-                <Text style={styles.modalSubtitle}>
-                  Valem só para esta escala. O rodízio usa esses números para sugerir membros.
-                </Text>
-              </View>
-              <TouchableOpacity onPress={() => setIsSlotsVisible(false)}>
-                <Text style={styles.closeText}>Fechar</Text>
+        <Text style={styles.sheetIntro}>
+          Valem só para esta escala. O rodízio usa esses números para sugerir membros.
+        </Text>
+
+        {slotsDraft.map((item, index) => (
+          <View key={item.communityPastoralId} style={styles.slotRow}>
+            <Text style={styles.slotName}>{item.name}</Text>
+            <View style={styles.slotStepper}>
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel={`Diminuir vagas de ${item.name}`}
+                style={styles.slotStepButton}
+                onPress={() =>
+                  setSlotsDraft((prev) =>
+                    prev.map((entry, entryIndex) =>
+                      entryIndex === index
+                        ? { ...entry, requiredPeople: Math.max(0, entry.requiredPeople - 1) }
+                        : entry,
+                    ),
+                  )
+                }
+              >
+                <Text style={styles.slotStepButtonText}>−</Text>
+              </TouchableOpacity>
+              <Text style={styles.slotValue}>{item.requiredPeople}</Text>
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel={`Aumentar vagas de ${item.name}`}
+                style={styles.slotStepButton}
+                onPress={() =>
+                  setSlotsDraft((prev) =>
+                    prev.map((entry, entryIndex) =>
+                      entryIndex === index
+                        ? { ...entry, requiredPeople: entry.requiredPeople + 1 }
+                        : entry,
+                    ),
+                  )
+                }
+              >
+                <Text style={styles.slotStepButtonText}>+</Text>
               </TouchableOpacity>
             </View>
-
-            <ScrollView showsVerticalScrollIndicator={false}>
-              {slotsDraft.map((item, index) => (
-                <View key={item.communityPastoralId} style={styles.slotRow}>
-                  <Text style={styles.slotName}>{item.name}</Text>
-                  <View style={styles.slotStepper}>
-                    <TouchableOpacity accessibilityRole="button" accessibilityLabel="Diminuir vagas"
-                      style={styles.slotStepButton}
-                      onPress={() =>
-                        setSlotsDraft((prev) =>
-                          prev.map((entry, entryIndex) =>
-                            entryIndex === index
-                              ? { ...entry, requiredPeople: Math.max(0, entry.requiredPeople - 1) }
-                              : entry,
-                          ),
-                        )
-                      }
-                    >
-                      <Text style={styles.slotStepButtonText}>−</Text>
-                    </TouchableOpacity>
-                    <Text style={styles.slotValue}>{item.requiredPeople}</Text>
-                    <TouchableOpacity accessibilityRole="button" accessibilityLabel="Aumentar vagas"
-                      style={styles.slotStepButton}
-                      onPress={() =>
-                        setSlotsDraft((prev) =>
-                          prev.map((entry, entryIndex) =>
-                            entryIndex === index
-                              ? { ...entry, requiredPeople: entry.requiredPeople + 1 }
-                              : entry,
-                          ),
-                        )
-                      }
-                    >
-                      <Text style={styles.slotStepButtonText}>+</Text>
-                    </TouchableOpacity>
-                  </View>
-                </View>
-              ))}
-            </ScrollView>
-
-            <TouchableOpacity
-              style={styles.primaryButton}
-              disabled={isSavingSlots || slotsDraft.length === 0}
-              onPress={handleSaveSlots}
-            >
-              <Text style={styles.primaryButtonText}>
-                {isSavingSlots ? 'Salvando...' : 'Salvar vagas'}
-              </Text>
-            </TouchableOpacity>
           </View>
-        </View>
-      </Modal>
+        ))}
+      </Sheet>
 
-      <Modal
-        animationType="slide"
-        transparent
+      <Sheet
         visible={isNotifyModalVisible}
-        onRequestClose={() => setIsNotifyModalVisible(false)}
+        onClose={() => setIsNotifyModalVisible(false)}
+        title="Avisar equipe"
+        dismissable={!isSendingNotify}
+        footer={
+          <Button
+            label="Enviar aviso"
+            busyLabel="Enviando…"
+            loading={isSendingNotify}
+            onPress={handleSendNotifyTeam}
+          />
+        }
       >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <View style={styles.modalHeaderText}>
-                <Text style={styles.modalTitle}>Avisar equipe</Text>
-                <Text style={styles.modalSubtitle}>
-                  Envia uma notificação para todos os membros escalados nesta escala
-                </Text>
-              </View>
-              <TouchableOpacity onPress={() => setIsNotifyModalVisible(false)}>
-                <Text style={styles.closeText}>Fechar</Text>
-              </TouchableOpacity>
-            </View>
+        <Text style={styles.sheetIntro}>
+          Envia uma notificação para quem está escalado nesta escala (menos quem recusou).
+        </Text>
 
-            <TextInput
-              style={styles.notifyInput}
-              placeholder="Ex: Missa adiantada 15 minutos hoje"
-              placeholderTextColor={colors.textSecondary}
-              multiline
-              value={notifyMessage}
-              onChangeText={setNotifyMessage}
-              maxLength={500}
-            />
-
-            <TouchableOpacity
-              style={styles.primaryButton}
-              disabled={isSendingNotify || !notifyMessage.trim()}
-              onPress={handleSendNotifyTeam}
-            >
-              <Text style={styles.primaryButtonText}>
-                {isSendingNotify ? 'Enviando...' : 'Enviar aviso'}
-              </Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
+        <TextInput
+          style={styles.notifyInput}
+          placeholder="Ex: Missa adiantada 15 minutos hoje"
+          placeholderTextColor={colors.placeholder}
+          accessibilityLabel="Mensagem do aviso para a equipe"
+          multiline
+          value={notifyMessage}
+          onChangeText={setNotifyMessage}
+          maxLength={500}
+        />
+      </Sheet>
     </SafeAreaView>
   );
 }
@@ -1392,12 +1564,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingTop: 18,
       gap: 4,
     },
-    backLink: {
-      fontSize: 14,
-      color: colors.primary,
-      fontWeight: '700',
-      marginBottom: 6,
-    },
+    noticeSpacing: { marginBottom: 10 },
     title: {
       fontSize: 24,
       fontWeight: '700',
@@ -1412,11 +1579,17 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       fontSize: 13,
       color: colors.textSecondary,
     },
+    statusLabel: {
+      fontSize: 13,
+      fontWeight: '700',
+      color: colors.textSecondary,
+      marginTop: 10,
+    },
     statusRow: {
       flexDirection: 'row',
       flexWrap: 'wrap',
       gap: 8,
-      marginTop: 10,
+      marginTop: 6,
     },
     headerActions: {
       flexDirection: 'row',
@@ -1429,11 +1602,13 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 10,
       paddingHorizontal: 14,
       paddingVertical: 8,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
     },
     autoFillButtonText: {
       fontSize: 13,
       fontWeight: '700',
-      color: colors.textInverse,
+      color: colors.onPrimary,
     },
     notifyTeamButton: {
       backgroundColor: `${colors.primary}18`,
@@ -1442,6 +1617,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 10,
       paddingHorizontal: 14,
       paddingVertical: 8,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
     },
     notifyTeamButtonText: {
       fontSize: 13,
@@ -1473,7 +1650,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       minHeight: 90,
       maxHeight: 160,
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       borderRadius: 12,
       padding: 12,
       fontSize: 14,
@@ -1483,7 +1660,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     roleInput: {
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       borderRadius: 12,
       padding: 12,
       fontSize: 14,
@@ -1547,6 +1724,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 10,
       paddingHorizontal: 12,
       paddingVertical: 8,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
     },
     openSlotButtonText: {
       fontSize: 12,
@@ -1591,6 +1770,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 10,
       paddingHorizontal: 12,
       paddingVertical: 8,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
     },
     addMemberButtonText: {
       fontSize: 12,
@@ -1618,6 +1799,11 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       fontSize: 13,
       color: colors.textSecondary,
     },
+    whatsappTouch: {
+      alignSelf: 'flex-start',
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
+    },
     whatsappLink: {
       fontSize: 13,
       color: colors.primary,
@@ -1630,16 +1816,16 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       textTransform: 'uppercase',
     },
     swapNote: {
-      backgroundColor: '#6d43a51a',
+      backgroundColor: `${colors.swap}1F`,
       borderWidth: 1,
-      borderColor: '#6d43a555',
+      borderColor: colors.swap,
       borderRadius: 10,
       paddingHorizontal: 10,
       paddingVertical: 8,
     },
     swapNoteText: {
       fontSize: 12,
-      color: '#6d43a5',
+      color: colors.swap,
       fontWeight: '600',
       lineHeight: 17,
     },
@@ -1653,19 +1839,23 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingHorizontal: 12,
       paddingVertical: 10,
       borderRadius: 10,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
     },
     smallPrimaryButtonText: {
-      color: colors.textInverse,
+      color: colors.onPrimary,
       fontSize: 12,
       fontWeight: '700',
     },
     smallSecondaryButton: {
       backgroundColor: colors.card,
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       paddingHorizontal: 12,
       paddingVertical: 10,
       borderRadius: 10,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
     },
     smallSecondaryButtonText: {
       color: colors.text,
@@ -1679,22 +1869,27 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingHorizontal: 12,
       paddingVertical: 10,
       borderRadius: 10,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
     },
     smallDangerButtonText: {
       color: colors.error,
       fontSize: 12,
       fontWeight: '700',
     },
+    // Casal: cor do Matrimônio (sacramento) no tema, legível nos dois modos
     coupleButton: {
-      backgroundColor: '#c45f8318',
+      backgroundColor: `${colors.eventTypes.SACRAMENT}1F`,
       borderWidth: 1,
-      borderColor: '#c45f83',
+      borderColor: colors.eventTypes.SACRAMENT,
       paddingHorizontal: 12,
       paddingVertical: 10,
       borderRadius: 10,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
     },
     coupleButtonText: {
-      color: '#c45f83',
+      color: colors.eventTypes.SACRAMENT,
       fontSize: 12,
       fontWeight: '700',
     },
@@ -1702,69 +1897,17 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       fontSize: 13,
       color: colors.textSecondary,
     },
-    modalOverlay: {
-      flex: 1,
-      backgroundColor: colors.overlay,
-      justifyContent: 'flex-end',
-    },
-    modalCard: {
-      maxHeight: '86%',
-      backgroundColor: colors.card,
-      borderTopLeftRadius: 24,
-      borderTopRightRadius: 24,
-      paddingHorizontal: 18,
-      paddingTop: 18,
-      paddingBottom: 24,
-    },
-    modalHeader: {
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      gap: 12,
-      marginBottom: 12,
-    },
-    modalHeaderText: {
-      flex: 1,
-      gap: 2,
-    },
-    modalTitle: {
-      fontSize: 20,
-      fontWeight: '700',
-      color: colors.text,
-    },
-    modalSubtitle: {
+    sheetIntro: {
       fontSize: 13,
       color: colors.textSecondary,
-    },
-    closeText: {
-      fontSize: 14,
-      color: colors.primary,
-      fontWeight: '700',
+      lineHeight: 19,
+      marginBottom: 12,
     },
     filterRow: {
       flexDirection: 'row',
       flexWrap: 'wrap',
       gap: 8,
       marginBottom: 12,
-    },
-    filterChip: {
-      paddingHorizontal: 12,
-      paddingVertical: 8,
-      borderRadius: 999,
-      borderWidth: 1,
-      borderColor: colors.border,
-      backgroundColor: colors.background,
-    },
-    filterChipActive: {
-      borderColor: colors.primary,
-      backgroundColor: `${colors.primary}18`,
-    },
-    filterChipText: {
-      fontSize: 12,
-      color: colors.textSecondary,
-      fontWeight: '700',
-    },
-    filterChipTextActive: {
-      color: colors.primary,
     },
     candidateList: {
       gap: 12,
@@ -1794,7 +1937,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     candidateCouple: {
       fontSize: 12,
-      color: '#c45f83',
+      color: colors.eventTypes.SACRAMENT,
       fontWeight: '700',
     },
     candidateBadge: {
@@ -1815,6 +1958,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.primary,
       borderRadius: 12,
       paddingVertical: 12,
+      minHeight: MIN_TOUCH,
       alignItems: 'center',
       justifyContent: 'center',
       marginTop: 4,
@@ -1822,18 +1966,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     primaryButtonText: {
       fontSize: 13,
       fontWeight: '700',
-      color: colors.textInverse,
-    },
-    coupleToggle: {
-      marginBottom: 10,
-    },
-    coupleToggleText: {
-      fontSize: 14,
-      fontWeight: '600',
-      color: colors.text,
-    },
-    rotationScroll: {
-      maxHeight: 320,
+      color: colors.onPrimary,
     },
     rotationCard: {
       backgroundColor: colors.background,
@@ -1888,8 +2021,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       gap: 12,
     },
     slotStepButton: {
-      width: 36,
-      height: 36,
+      width: MIN_TOUCH,
+      height: MIN_TOUCH,
       borderRadius: 10,
       borderWidth: 1,
       borderColor: colors.border,

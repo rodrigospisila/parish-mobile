@@ -450,6 +450,8 @@ export interface AgentContribution {
   member: { id: string; fullName: string };
   /** Até 24 h, só pelo próprio agente */
   canUndo: boolean;
+  /** true: reenvio com a mesma chave — o servidor devolveu o lançamento já feito, sem duplicar */
+  replayed?: boolean;
 }
 
 export interface RegisterAgentContributionInput {
@@ -465,6 +467,8 @@ export interface RegisterAgentContributionInput {
   date?: string;
   note?: string;
   receiptNumber?: string;
+  /** Uma por formulário (8–64 de [A-Za-z0-9-]): reenvio com a mesma chave não duplica o lançamento */
+  idempotencyKey?: string;
 }
 
 export type ManagedCampaignStatus = 'ACTIVE' | 'PAUSED' | 'CLOSED';
@@ -497,7 +501,19 @@ export const searchAgentMembers = (q: string): Promise<AgentMember[]> =>
 
 /** Registra na hora uma contribuição presencial em nome do fiel (já confirmada). */
 export const registerAgentContribution = (input: RegisterAgentContributionInput): Promise<AgentContribution> =>
-  wrap(async () => (await api.post('/tithe/agent/contributions', input)).data);
+  wrap(async () => {
+    try {
+      return (await api.post('/tithe/agent/contributions', input)).data;
+    } catch (error) {
+      // Servidor anterior à chave recusa campo desconhecido (400 citando o campo): reenvia sem ela
+      const message = axios.isAxiosError(error) ? JSON.stringify(error.response?.data?.message ?? '') : '';
+      if (input.idempotencyKey && axios.isAxiosError(error) && error.response?.status === 400 && /idempotencyKey/.test(message)) {
+        const { idempotencyKey: _legacy, ...withoutKey } = input;
+        return (await api.post('/tithe/agent/contributions', withoutKey)).data;
+      }
+      throw error;
+    }
+  });
 
 /** Lançamentos deste agente nas últimas 48 h. */
 export const getAgentRecent = (): Promise<AgentContribution[]> =>

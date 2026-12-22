@@ -8,8 +8,6 @@ import {
   ScrollView,
   ActivityIndicator,
   RefreshControl,
-  Modal,
-  FlatList,
   TextInput,
 } from 'react-native';
 // SafeAreaView da safe-area-context: o do react-native só vale no iOS (no Android
@@ -32,30 +30,49 @@ import {
   rejectSwap,
   cancelSwap,
 } from '../../src/services/swapService';
-import { getEventTypeColor } from '../../src/services/eventService';
-import { formatToBrazilianDate } from '../../src/utils/dateUtils';
+import { useEventTypeColor } from '../../src/hooks/useThemedStyles';
+import { scheduleStartDate, scheduleTimeLabel, scheduleWhenLabel } from '../../src/services/scheduleService';
 import { useTrackScreen } from '../../src/services/analytics';
+import {
+  Button,
+  CachedDataNotice,
+  ErrorState,
+  HIT_SLOP,
+  MIN_TOUCH,
+  Notice,
+  Sheet,
+  describeLoadError,
+} from '../../src/components/ui';
 
 /**
- * Quando a escala tem startTime próprio (agenda fixa grava a data à meia-noite
- * UTC), o dia é formatado em UTC e a hora vem crua do startTime — sem o fuso
- * do aparelho deslocar dia/horário.
+ * Data e hora da escala: a da agenda fixa grava o dia à meia-noite UTC e a hora
+ * em startTime (sem isso, no fuso do aparelho viraria a véspera às 21:00).
  */
-const rosterWhenLabel = (roster: { eventDate: string; startTime?: string | null }): string => {
-  if (roster.startTime && /^\d{1,2}:\d{2}$/.test(roster.startTime)) {
-    const date = new Date(roster.eventDate);
-    const day = `${String(date.getUTCDate()).padStart(2, '0')}/${String(
-      date.getUTCMonth() + 1,
-    ).padStart(2, '0')}/${date.getUTCFullYear()}`;
-    return `${day} às ${roster.startTime}`;
-  }
-  return `${formatToBrazilianDate(roster.eventDate, 'dd/MM/yyyy')} às ${formatToBrazilianDate(roster.eventDate, 'HH:mm')}`;
+const rosterWhenLabel = (roster: UserRoster): string =>
+  scheduleWhenLabel({ date: roster.eventDate, startTime: roster.startTime, isStandalone: roster.isStandalone });
+
+/**
+ * Início da escala em ms, só quando a hora é conhecida: a resposta feita sem
+ * internet não é enviada depois que a escala começou.
+ */
+const rosterStartsAt = (roster: UserRoster): number | undefined => {
+  const when = { date: roster.eventDate, startTime: roster.startTime, isStandalone: roster.isStandalone };
+  return scheduleTimeLabel(when) ? scheduleStartDate(when)?.getTime() : undefined;
 };
+
+/** Escala do pedido de troca: sem evento (`event: null`) a data é só o dia. */
+const swapWhenLabel = (schedule: NonNullable<NonNullable<SwapRequest['assignment']>['schedule']>): string =>
+  scheduleWhenLabel({
+    date: schedule.date,
+    startTime: schedule.startTime,
+    isStandalone: schedule.event === undefined ? undefined : !schedule.event,
+  });
 
 export default function ScheduleScreen() {
   useTrackScreen('screen_schedule');
   const { user } = useAuth();
   const colors = useColors();
+  const eventTypeColor = useEventTypeColor();
   // Rota "minhas" (my-assignments): o servidor decide pela comunidade das
   // escalas da pessoa — só o 403 da própria chamada bloqueia a tela
   const { refresh: refreshPlan } = useEntitlements();
@@ -84,8 +101,17 @@ export default function ScheduleScreen() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [historyLoaded, setHistoryLoaded] = useState(false);
+  // Falha ao carregar: erro (sem nada para mostrar) ou aviso de dado salvo antes
+  const [rostersError, setRostersError] = useState<unknown>(null);
+  const [cacheInfo, setCacheInfo] = useState<{ cachedAt: number; error?: unknown } | null>(null);
+  const [historyError, setHistoryError] = useState<unknown>(null);
   const [processingRosterId, setProcessingRosterId] = useState<string | null>(null);
-  const [teamModal, setTeamModal] = useState<{ roster: UserRoster; team: ScheduleTeamMember[]; loading: boolean } | null>(null);
+  const [teamModal, setTeamModal] = useState<{
+    roster: UserRoster;
+    team: ScheduleTeamMember[];
+    loading: boolean;
+    error?: unknown;
+  } | null>(null);
 
   // Troca de escala (4.6)
   const [swaps, setSwaps] = useState<MySwaps | null>(null);
@@ -112,16 +138,26 @@ export default function ScheduleScreen() {
         setIsRefreshing(true);
         setHistoryLoaded(false);
         setHistoryRosters([]);
+        setHistoryError(null);
       } else if (!silent) {
         setIsLoadingRosters(true);
       }
 
       try {
-        const rosters = await getUserUpcomingRosters(user.id);
-        setUserRosters(rosters);
+        const result = await getUserUpcomingRosters(user.id);
+        setUserRosters(result.rosters);
+        setCacheInfo(
+          result.fromCache && result.cachedAt ? { cachedAt: result.cachedAt, error: result.error } : null,
+        );
+        setRostersError(null);
         trackPlan(null);
       } catch (error) {
-        if (!trackPlan(error)) console.error('Erro ao carregar escalas:', error);
+        // Sem cache: a tela mostra o erro com "Tentar de novo" (a lista que já
+        // estava na tela continua, com aviso) — nunca "não está escalado"
+        if (!trackPlan(error)) {
+          console.error('Erro ao carregar escalas:', error);
+          setRostersError(error);
+        }
       } finally {
         setIsLoadingRosters(false);
         setIsRefreshing(false);
@@ -135,12 +171,14 @@ export default function ScheduleScreen() {
   const loadHistory = useCallback(async () => {
     if (!user?.id || historyLoaded || isLoadingHistory) return;
     setIsLoadingHistory(true);
+    setHistoryError(null);
     try {
       const history = await getUserRosterHistory(user.id);
       setHistoryRosters(history);
       setHistoryLoaded(true);
     } catch (error) {
       console.error('Erro ao carregar histórico:', error);
+      setHistoryError(error);
     } finally {
       setIsLoadingHistory(false);
     }
@@ -198,7 +236,7 @@ export default function ScheduleScreen() {
   const handleConfirmPresence = async (roster: UserRoster) => {
     setProcessingRosterId(roster.id);
     try {
-      const outcome = await confirmRosterPresence(roster.id);
+      const outcome = await confirmRosterPresence(roster.id, roster.eventTitle, rosterStartsAt(roster));
       if (outcome !== 'error') {
         setUserRosters((prev) =>
           prev.map((r) =>
@@ -210,10 +248,10 @@ export default function ScheduleScreen() {
         if (outcome === 'queued') {
           Alert.alert(
             'Sem conexão',
-            `Sua confirmação em "${roster.eventTitle}" foi salva no aparelho e será enviada automaticamente quando a internet voltar.`,
+            `Sua confirmação em "${roster.eventTitle}" foi salva no aparelho e será enviada quando você abrir o app com internet.`,
           );
         } else {
-          Alert.alert('Presença Confirmada', `Você confirmou presença em "${roster.eventTitle}".`);
+          Alert.alert('Presença confirmada', `Você confirmou presença em "${roster.eventTitle}".`);
         }
       } else {
         Alert.alert('Erro', 'Não foi possível confirmar sua presença. Tente novamente.');
@@ -246,7 +284,7 @@ export default function ScheduleScreen() {
           ),
         );
         Alert.alert(
-          action === 'confirm' ? '🎵 Grupo confirmado' : '🎵 Grupo recusado',
+          action === 'confirm' ? 'Grupo confirmado' : 'Grupo recusado',
           `Resposta registrada para toda a equipe${roster.pastoralGroupName ? ` "${roster.pastoralGroupName}"` : ''}.`,
         );
       } catch (error) {
@@ -280,11 +318,11 @@ export default function ScheduleScreen() {
         let coupleDeclined: string | null = null;
         let outcome: RosterWriteOutcome;
         if (declineCouple) {
-          const result = await declineRosterPresenceWithCouple(roster.id);
+          const result = await declineRosterPresenceWithCouple(roster.id, roster.eventTitle, rosterStartsAt(roster));
           outcome = result.outcome;
           coupleDeclined = result.coupleDeclined;
         } else {
-          outcome = await declineRosterPresence(roster.id);
+          outcome = await declineRosterPresence(roster.id, undefined, false, roster.eventTitle, rosterStartsAt(roster));
         }
         if (outcome !== 'error') {
           setUserRosters((prev) =>
@@ -295,7 +333,7 @@ export default function ScheduleScreen() {
           if (outcome === 'queued') {
             Alert.alert(
               'Sem conexão',
-              'Sua resposta foi salva no aparelho e será enviada automaticamente quando a internet voltar.',
+              'Sua resposta foi salva no aparelho e será enviada quando você abrir o app com internet.',
             );
           } else if (declineCouple) {
             // Só confirma o par quando o backend de fato recusou o cônjuge
@@ -313,7 +351,7 @@ export default function ScheduleScreen() {
         setProcessingRosterId(null);
       }
     };
-    const title = wasConfirmed ? 'Cancelar Presença' : 'Declinar Presença';
+    const title = wasConfirmed ? 'Cancelar presença' : 'Recusar presença';
     // Pastoral "casais servem juntos": oferece recusar o par completo
     if (roster.coupleWith) {
       Alert.alert(
@@ -331,18 +369,24 @@ export default function ScheduleScreen() {
       title,
       wasConfirmed
         ? `Tem certeza que deseja cancelar sua presença confirmada em "${roster.eventTitle}"?\n\nO coordenador da pastoral será notificado.`
-        : `Tem certeza que deseja declinar sua presença em "${roster.eventTitle}"?\n\nO coordenador da pastoral será notificado.`,
+        : `Tem certeza que deseja recusar sua presença em "${roster.eventTitle}"?\n\nO coordenador da pastoral será notificado.`,
       [
         { text: 'Voltar', style: 'cancel' },
-        { text: wasConfirmed ? 'Cancelar presença' : 'Declinar', style: 'destructive', onPress: () => void doDecline(false) },
+        { text: wasConfirmed ? 'Cancelar presença' : 'Recusar', style: 'destructive', onPress: () => void doDecline(false) },
       ],
     );
   };
 
   const openTeamModal = async (roster: UserRoster) => {
     setTeamModal({ roster, team: [], loading: true });
-    const team = await getScheduleTeam(roster.scheduleId);
-    setTeamModal({ roster, team, loading: false });
+    // Só atualiza a folha se ela ainda estiver aberta para a mesma escala
+    const settle = (next: { team: ScheduleTeamMember[]; error?: unknown }) =>
+      setTeamModal((prev) => (prev && prev.roster.id === roster.id ? { roster, loading: false, ...next } : prev));
+    try {
+      settle({ team: await getScheduleTeam(roster.scheduleId) });
+    } catch (error) {
+      settle({ team: [], error });
+    }
   };
 
   // ===== Troca de escala (4.6) =====
@@ -354,16 +398,46 @@ export default function ScheduleScreen() {
       await requestSwap(swapModalRoster.id, { message: swapMessage.trim() || undefined });
       Alert.alert(
         'Pedido enviado',
-        'Seu pedido de troca ficou aberto à pastoral. Quando alguém aceitar, a escala passa a ser dessa pessoa.',
+        'Avisamos os colegas da pastoral. Até alguém assumir, a escala continua sendo sua.',
       );
       setSwapModalRoster(null);
       setSwapMessage('');
-      loadSwaps();
+      // Recarrega para o cartão trocar "Pedir troca" por "Troca pedida"
+      void loadUserRosters(false, true);
     } catch (error: any) {
+      // Ex.: 409 "Você já pediu troca desta escala..." — o cartão passa a mostrar o pedido aberto
       Alert.alert('Erro', error?.message || 'Não foi possível pedir a troca.');
+      void loadUserRosters(false, true);
     } finally {
       setSwapSubmitting(false);
     }
+  };
+
+  /** Cartão com pedido de troca aberto: "Troca pedida — cancelar pedido". */
+  const handleCancelPendingSwap = (swapId: string, roster: UserRoster) => {
+    Alert.alert(
+      'Cancelar o pedido de troca?',
+      `A escala "${roster.eventTitle}" continua sendo sua.`,
+      [
+        { text: 'Voltar', style: 'cancel' },
+        {
+          text: 'Cancelar pedido',
+          style: 'destructive',
+          onPress: async () => {
+            setProcessingSwapId(swapId);
+            try {
+              await cancelSwap(swapId);
+              await loadUserRosters(false, true);
+            } catch (error: any) {
+              Alert.alert('Erro', error?.message || 'Não foi possível cancelar o pedido.');
+            } finally {
+              setProcessingSwapId(null);
+            }
+          },
+        },
+      ],
+      { cancelable: true },
+    );
   };
 
   const handleSwapAction = async (swap: SwapRequest, action: 'accept' | 'reject' | 'cancel') => {
@@ -377,7 +451,7 @@ export default function ScheduleScreen() {
           if (error?.isGlobalConflict) {
             const proceed = await new Promise<boolean>((resolve) => {
               Alert.alert(
-                '⚠ Você já está escalado neste dia',
+                'Você já está escalado neste dia',
                 `${error.message}\n\nAceitar a troca mesmo assim?`,
                 [
                   { text: 'Cancelar', style: 'cancel', onPress: () => resolve(false) },
@@ -404,7 +478,9 @@ export default function ScheduleScreen() {
       loadSwaps();
       loadUserRosters(true);
     } catch (error: any) {
+      // Ex.: 409 "Esta escala já mudou de dono" — a lista some/atualiza ao recarregar
       Alert.alert('Erro', error?.message || 'Não foi possível concluir a ação.');
+      void loadUserRosters(false, true);
     } finally {
       setProcessingSwapId(null);
     }
@@ -423,7 +499,7 @@ export default function ScheduleScreen() {
   const getStatusText = (status: RosterConfirmationStatus) => {
     if (status === 'checked_in') return 'Presente';
     if (status === 'confirmed') return 'Confirmado';
-    if (status === 'declined') return 'Declinado';
+    if (status === 'declined') return 'Recusado';
     return 'Pendente';
   };
 
@@ -431,8 +507,15 @@ export default function ScheduleScreen() {
 
   const renderRosterCard = (roster: UserRoster, isHistory = false) => {
     const isProcessing = processingRosterId === roster.id;
-    const statusColor = getStatusColor(roster.confirmationStatus);
+    // Escala cancelada pela coordenação: faixa "Cancelada" e nenhuma resposta
+    // (a API recusa confirmar/recusar/trocar escala cancelada)
+    const isCancelled = roster.scheduleStatus === 'CANCELLED';
+    const canRespond = !isHistory && !isCancelled;
+    const statusColor = isCancelled ? colors.error : getStatusColor(roster.confirmationStatus);
     const isFocused = !isHistory && !!focusAssignmentId && roster.id === focusAssignmentId;
+    // Pedido de troca aberto desta escala (API nova manda no cartão; a antiga, só em /swaps/mine)
+    const pendingSwapId =
+      roster.pendingSwapId ?? myPendingRequests.find((swap) => swap.assignmentId === roster.id)?.id ?? null;
 
     return (
       <View
@@ -448,35 +531,39 @@ export default function ScheduleScreen() {
         }
       >
         <View
-          style={[styles.rosterTypeIndicator, { backgroundColor: getEventTypeColor(roster.eventType) }]}
+          style={[styles.rosterTypeIndicator, { backgroundColor: eventTypeColor(roster.eventType) }]}
         />
         <View style={styles.rosterContent}>
-          {isFocused && roster.confirmationStatus === 'pending' ? (
+          {isFocused && canRespond && roster.confirmationStatus === 'pending' ? (
             <Text style={{ fontSize: 12, fontWeight: '700', color: colors.primary, marginBottom: 4 }}>
               Responda aqui: confirme ou recuse sua presença
             </Text>
           ) : null}
           <View style={styles.rosterHeader}>
             <Text style={styles.rosterEventTitle} numberOfLines={1}>
-              {roster.coupleWith ? '💍 ' : ''}{roster.eventTitle}
+              {roster.eventTitle}
             </Text>
             <View style={[styles.statusBadge, { backgroundColor: statusColor + '20' }]}>
               <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
               <Text style={[styles.statusText, { color: statusColor }]}>
-                {getStatusText(roster.confirmationStatus)}
+                {isCancelled ? 'Cancelada' : getStatusText(roster.confirmationStatus)}
               </Text>
             </View>
           </View>
           {roster.coupleWith ? (
-            <Text style={{ fontSize: 12, color: colors.textSecondary, marginTop: 2 }}>
+            <Text
+              style={{ fontSize: 12, color: colors.textSecondary, marginTop: 2 }}
+              accessibilityLabel={`Servindo em casal com ${roster.coupleWith}`}
+            >
               💍 Servindo em casal com {roster.coupleWith}
             </Text>
           ) : null}
 
-          <Text style={styles.rosterDate}>
+          <Text style={[styles.rosterDate, !roster.eventLocation && styles.rosterDateLast]}>
             {rosterWhenLabel(roster)}
           </Text>
-          <Text style={styles.rosterLocation}>{roster.eventLocation}</Text>
+          {/* Sem local gravado (escala ou evento): a linha some e a comunidade aparece abaixo */}
+          {roster.eventLocation ? <Text style={styles.rosterLocation}>{roster.eventLocation}</Text> : null}
 
           <View style={styles.rosterPastoralContainer}>
             <Text style={styles.rosterPastoralName}>
@@ -485,23 +572,39 @@ export default function ScheduleScreen() {
             </Text>
             <Text style={styles.rosterResponsibilities}>{roster.responsibilities}</Text>
             {roster.pastoralGroupName ? (
-              <Text style={styles.rosterGroupLine}>
+              <Text
+                style={styles.rosterGroupLine}
+                accessibilityLabel={`Grupo: ${roster.pastoralGroupName}${roster.isGroupLeader ? ', você é o líder' : ''}`}
+              >
                 🎵 Grupo: {roster.pastoralGroupName}
                 {roster.isGroupLeader ? ' — você é o líder' : ''}
               </Text>
             ) : null}
           </View>
 
-          {/* Ações: apenas em escalas futuras e não finalizadas */}
-          {!isHistory && roster.confirmationStatus === 'pending' && (
+          {isCancelled && (
+            <View style={styles.declinedMessage}>
+              <Text style={styles.declinedMessageText}>
+                {isHistory
+                  ? 'A coordenação cancelou esta escala.'
+                  : 'A coordenação cancelou esta escala. Não precisa responder.'}
+              </Text>
+            </View>
+          )}
+
+          {/* Ações: apenas em escalas futuras, não canceladas e não finalizadas */}
+          {canRespond && roster.confirmationStatus === 'pending' && (
             <View style={styles.actionButtons}>
               <TouchableOpacity
                 style={[styles.actionButton, styles.confirmButton]}
                 onPress={() => handleConfirmPresence(roster)}
                 disabled={isProcessing}
+                accessibilityRole="button"
+                accessibilityLabel={`Confirmar presença em ${roster.eventTitle}`}
+                accessibilityState={{ disabled: isProcessing, busy: isProcessing }}
               >
                 {isProcessing ? (
-                  <ActivityIndicator size="small" color="#fff" />
+                  <ActivityIndicator size="small" color={colors.onFill} />
                 ) : (
                   <Text style={styles.confirmButtonText}>Confirmar</Text>
                 )}
@@ -510,13 +613,16 @@ export default function ScheduleScreen() {
                 style={[styles.actionButton, styles.declineButton]}
                 onPress={() => handleDeclinePresence(roster)}
                 disabled={isProcessing}
+                accessibilityRole="button"
+                accessibilityLabel={`Recusar presença em ${roster.eventTitle}`}
+                accessibilityState={{ disabled: isProcessing }}
               >
-                <Text style={styles.declineButtonText}>Declinar</Text>
+                <Text style={styles.declineButtonText}>Recusar</Text>
               </TouchableOpacity>
             </View>
           )}
 
-          {!isHistory &&
+          {canRespond &&
             roster.confirmationStatus === 'pending' &&
             roster.isGroupLeader &&
             roster.pastoralGroupId ? (
@@ -525,6 +631,8 @@ export default function ScheduleScreen() {
                 style={[styles.actionButton, styles.groupRespondButton]}
                 onPress={() => handleGroupRespond(roster, 'confirm')}
                 disabled={isProcessing}
+                accessibilityRole="button"
+                accessibilityLabel="Confirmar grupo"
               >
                 <Text style={styles.groupRespondButtonText}>🎵 Confirmar grupo</Text>
               </TouchableOpacity>
@@ -532,21 +640,27 @@ export default function ScheduleScreen() {
                 style={[styles.actionButton, styles.groupDeclineButton]}
                 onPress={() => handleGroupRespond(roster, 'decline')}
                 disabled={isProcessing}
+                accessibilityRole="button"
+                accessibilityLabel="Recusar pelo grupo"
               >
                 <Text style={styles.groupDeclineButtonText}>Recusar grupo</Text>
               </TouchableOpacity>
             </View>
           ) : null}
 
-          {!isHistory && roster.confirmationStatus === 'confirmed' && (
+          {canRespond && roster.confirmationStatus === 'confirmed' && (
             <>
               <View style={styles.confirmedMessage}>
-                <Text style={styles.confirmedMessageText}>✓ Presença confirmada</Text>
+                <Text style={styles.confirmedMessageText} accessibilityLabel="Presença confirmada">
+                  ✓ Presença confirmada
+                </Text>
               </View>
               <TouchableOpacity
                 style={[styles.actionButton, styles.declineButton, styles.cancelConfirmedButton]}
                 onPress={() => handleDeclinePresence(roster)}
                 disabled={isProcessing}
+                accessibilityRole="button"
+                accessibilityLabel={`Cancelar presença em ${roster.eventTitle}`}
               >
                 {isProcessing ? (
                   <ActivityIndicator size="small" color={colors.error} />
@@ -557,33 +671,61 @@ export default function ScheduleScreen() {
             </>
           )}
 
-          {roster.confirmationStatus === 'checked_in' && (
+          {!isCancelled && roster.confirmationStatus === 'checked_in' && (
             <View style={[styles.confirmedMessage, { backgroundColor: colors.success + '15' }]}>
-              <Text style={[styles.confirmedMessageText, { color: colors.success }]}>
+              <Text
+                style={[styles.confirmedMessageText, { color: colors.success }]}
+                accessibilityLabel="Presença registrada pelo coordenador"
+              >
                 ✓ Presença registrada pelo coordenador
               </Text>
             </View>
           )}
 
-          {roster.confirmationStatus === 'declined' && (
+          {!isCancelled && roster.confirmationStatus === 'declined' && (
             <View style={styles.declinedMessage}>
-              <Text style={styles.declinedMessageText}>✗ Presença declinada</Text>
+              <Text style={styles.declinedMessageText}>Presença recusada</Text>
             </View>
           )}
 
-          <TouchableOpacity style={styles.teamButton} onPress={() => openTeamModal(roster)}>
+          <TouchableOpacity
+            style={styles.teamButton}
+            onPress={() => openTeamModal(roster)}
+            accessibilityRole="button"
+            accessibilityLabel={`Ver equipe escalada em ${roster.eventTitle}`}
+          >
             <Text style={styles.teamButtonText}>Ver equipe escalada</Text>
           </TouchableOpacity>
 
-          {/* Troca de escala (4.6): apenas escalas futuras não declinadas */}
-          {!isHistory && roster.confirmationStatus !== 'declined' && roster.confirmationStatus !== 'checked_in' && (
-            <TouchableOpacity
-              style={styles.swapButton}
-              onPress={() => { setSwapModalRoster(roster); setSwapMessage(''); }}
-            >
-              <Text style={styles.swapButtonText}>🔄 Pedir troca</Text>
-            </TouchableOpacity>
-          )}
+          {/* Troca de escala (4.6): apenas escalas futuras não recusadas; com pedido aberto, cancelar */}
+          {canRespond &&
+            roster.confirmationStatus !== 'declined' &&
+            roster.confirmationStatus !== 'checked_in' &&
+            (pendingSwapId ? (
+              <TouchableOpacity
+                style={styles.swapButton}
+                onPress={() => handleCancelPendingSwap(pendingSwapId, roster)}
+                disabled={processingSwapId === pendingSwapId}
+                accessibilityRole="button"
+                accessibilityLabel={`Troca pedida para ${roster.eventTitle}. Cancelar o pedido`}
+                accessibilityState={{ busy: processingSwapId === pendingSwapId }}
+              >
+                {processingSwapId === pendingSwapId ? (
+                  <ActivityIndicator size="small" color={colors.warning} />
+                ) : (
+                  <Text style={styles.swapButtonText}>Troca pedida — cancelar pedido</Text>
+                )}
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                style={styles.swapButton}
+                onPress={() => { setSwapModalRoster(roster); setSwapMessage(''); }}
+                accessibilityRole="button"
+                accessibilityLabel={`Pedir troca da escala em ${roster.eventTitle}`}
+              >
+                <Text style={styles.swapButtonText}>Pedir troca</Text>
+              </TouchableOpacity>
+            ))}
         </View>
       </View>
     );
@@ -616,9 +758,7 @@ export default function ScheduleScreen() {
           {swap.assignment?.role ? ` · ${swap.assignment.role}` : ''}
         </Text>
         {scheduleInfo?.date && (
-          <Text style={styles.swapCardDate}>
-            {formatToBrazilianDate(scheduleInfo.date, 'dd/MM/yyyy')} às {formatToBrazilianDate(scheduleInfo.date, 'HH:mm')}
-          </Text>
+          <Text style={styles.swapCardDate}>{swapWhenLabel(scheduleInfo)}</Text>
         )}
         {kind === 'invite' && (
           <Text style={styles.swapCardMeta}>Pedido por {swap.requesterName ?? 'membro da pastoral'}</Text>
@@ -631,14 +771,16 @@ export default function ScheduleScreen() {
                 style={[styles.actionButton, styles.confirmButton]}
                 disabled={isProcessing}
                 onPress={() => handleSwapAction(swap, 'accept')}
+                accessibilityRole="button"
               >
-                {isProcessing ? <ActivityIndicator size="small" color="#fff" /> : <Text style={styles.confirmButtonText}>Assumir escala</Text>}
+                {isProcessing ? <ActivityIndicator size="small" color={colors.onFill} /> : <Text style={styles.confirmButtonText}>Assumir escala</Text>}
               </TouchableOpacity>
               {canRejectSwap(swap) && (
                 <TouchableOpacity
                   style={[styles.actionButton, styles.declineButton]}
                   disabled={isProcessing}
                   onPress={() => handleSwapAction(swap, 'reject')}
+                  accessibilityRole="button"
                 >
                   <Text style={styles.declineButtonText}>{swap.targetId ? 'Recusar' : 'Encerrar pedido'}</Text>
                 </TouchableOpacity>
@@ -649,6 +791,7 @@ export default function ScheduleScreen() {
               style={[styles.actionButton, styles.declineButton]}
               disabled={isProcessing}
               onPress={() => handleSwapAction(swap, 'cancel')}
+              accessibilityRole="button"
             >
               {isProcessing ? <ActivityIndicator size="small" color={colors.error} /> : <Text style={styles.declineButtonText}>Cancelar pedido</Text>}
             </TouchableOpacity>
@@ -701,14 +844,38 @@ export default function ScheduleScreen() {
               <ActivityIndicator size="small" color={colors.primary} />
               <Text style={styles.loadingText}>Carregando escalas...</Text>
             </View>
-          ) : userRosters.length > 0 ? (
-            <View style={styles.rostersContainer}>{userRosters.map((r) => renderRosterCard(r, false))}</View>
-          ) : (
-            <View style={styles.emptyRostersCard}>
-              <Text style={styles.emptyRostersText}>
-                Você não está escalado(a) para nenhum evento próximo.
-              </Text>
+          ) : rostersError && userRosters.length === 0 ? (
+            <View style={styles.stateCard}>
+              <ErrorState compact error={rostersError} onRetry={() => void loadUserRosters()} />
             </View>
+          ) : (
+            <>
+              {cacheInfo ? (
+                <CachedDataNotice
+                  cachedAt={cacheInfo.cachedAt}
+                  error={cacheInfo.error}
+                  onRetry={() => void loadUserRosters(false, true)}
+                  style={styles.noticeSpacing}
+                />
+              ) : rostersError ? (
+                <Notice
+                  tone="warning"
+                  message={`${describeLoadError(rostersError).title}. Mostrando as escalas carregadas antes.`}
+                  actionLabel="Tentar de novo"
+                  onAction={() => void loadUserRosters(false, true)}
+                  style={styles.noticeSpacing}
+                />
+              ) : null}
+              {userRosters.length > 0 ? (
+                <View style={styles.rostersContainer}>{userRosters.map((r) => renderRosterCard(r, false))}</View>
+              ) : (
+                <View style={styles.emptyRostersCard}>
+                  <Text style={styles.emptyRostersText}>
+                    Você não está escalado(a) para nenhum evento próximo.
+                  </Text>
+                </View>
+              )}
+            </>
           )}
         </View>
 
@@ -742,9 +909,15 @@ export default function ScheduleScreen() {
         {/* Histórico */}
         <View style={styles.section}>
           <View style={styles.historySectionHeader}>
-            <Text style={styles.historySectionTitle}>Histórico</Text>
-            {!historyLoaded && !isLoadingHistory && (
-              <TouchableOpacity onPress={loadHistory}>
+            <Text style={styles.historySectionTitle} accessibilityRole="header">Histórico</Text>
+            {!historyLoaded && !isLoadingHistory && !historyError && (
+              <TouchableOpacity
+                onPress={loadHistory}
+                style={styles.historyLoadButton}
+                hitSlop={HIT_SLOP}
+                accessibilityRole="button"
+                accessibilityLabel="Carregar o histórico de escalas"
+              >
                 <Text style={styles.historyLoadLink}>Carregar</Text>
               </TouchableOpacity>
             )}
@@ -756,6 +929,12 @@ export default function ScheduleScreen() {
               <Text style={styles.loadingText}>Carregando histórico...</Text>
             </View>
           )}
+
+          {historyError && !isLoadingHistory ? (
+            <View style={styles.stateCard}>
+              <ErrorState compact error={historyError} onRetry={() => void loadHistory()} />
+            </View>
+          ) : null}
 
           {historyLoaded && historyRosters.length === 0 && (
             <View style={styles.emptyRostersCard}>
@@ -771,141 +950,106 @@ export default function ScheduleScreen() {
         <View style={{ height: 24 }} />
       </ScrollView>
 
-      {/* Modal de equipe escalada */}
-      <Modal
-        visible={!!teamModal}
-        animationType="slide"
-        transparent
-        onRequestClose={() => setTeamModal(null)}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContainer}>
-            <View style={styles.modalHeader}>
-              <View style={styles.modalHeaderText}>
-                <Text style={styles.modalTitle}>{teamModal?.roster.eventTitle}</Text>
-                <Text style={styles.modalSubtitle}>Equipe escalada</Text>
+      {/* Equipe escalada */}
+      <Sheet visible={!!teamModal} onClose={() => setTeamModal(null)} title="Equipe escalada">
+        <Text style={styles.modalSubtitle}>{teamModal?.roster.eventTitle}</Text>
+        {teamModal?.loading ? (
+          /* Skeleton loader */
+          <View style={styles.skeletonContainer}>
+            {[1, 2, 3].map((i) => (
+              <View key={i} style={styles.skeletonRow}>
+                <View style={styles.skeletonAvatar} />
+                <View style={styles.skeletonLines}>
+                  <View style={[styles.skeletonLine, { width: '60%' }]} />
+                  <View style={[styles.skeletonLine, { width: '40%', opacity: 0.5 }]} />
+                </View>
+                <View style={styles.skeletonBadge} />
               </View>
-              <TouchableOpacity accessibilityRole="button" accessibilityLabel="Fechar" onPress={() => setTeamModal(null)} style={styles.modalCloseButton}>
-                <Text style={styles.modalCloseText}>✕</Text>
-              </TouchableOpacity>
-            </View>
-
-            {teamModal?.loading ? (
-              /* Skeleton loader */
-              <View style={styles.skeletonContainer}>
-                {[1, 2, 3].map((i) => (
-                  <View key={i} style={styles.skeletonRow}>
-                    <View style={styles.skeletonAvatar} />
-                    <View style={styles.skeletonLines}>
-                      <View style={[styles.skeletonLine, { width: '60%' }]} />
-                      <View style={[styles.skeletonLine, { width: '40%', opacity: 0.5 }]} />
-                    </View>
-                    <View style={styles.skeletonBadge} />
+            ))}
+          </View>
+        ) : teamModal?.error ? (
+          <ErrorState compact error={teamModal.error} onRetry={() => void openTeamModal(teamModal.roster)} />
+        ) : teamModal?.team.length === 0 ? (
+          <View style={styles.modalLoading}>
+            <Text style={styles.emptyRostersText}>Ninguém escalado nesta escala ainda.</Text>
+          </View>
+        ) : (
+          <View style={styles.teamList}>
+            {teamModal?.team.map((item) => {
+              const memberStatusColor =
+                item.checkedIn
+                  ? colors.success
+                  : item.status === 'CONFIRMED'
+                    ? colors.primary
+                    : item.status === 'DECLINED'
+                      ? colors.error
+                      : colors.warning;
+              const memberStatusLabel =
+                item.checkedIn
+                  ? 'Presente'
+                  : item.status === 'CONFIRMED'
+                    ? 'Confirmado'
+                    : item.status === 'DECLINED'
+                      ? 'Recusou'
+                      : 'Pendente';
+              return (
+                <View key={item.assignmentId} style={styles.teamMemberRow}>
+                  <View style={styles.teamMemberAvatar}>
+                    <Text style={styles.teamMemberAvatarText}>
+                      {item.memberName.charAt(0).toUpperCase()}
+                    </Text>
                   </View>
-                ))}
-              </View>
-            ) : teamModal?.team.length === 0 ? (
-              <View style={styles.modalLoading}>
-                <Text style={styles.emptyRostersText}>Nenhum membro encontrado.</Text>
-              </View>
-            ) : (
-              <FlatList
-                data={teamModal?.team}
-                keyExtractor={(item: ScheduleTeamMember) => item.assignmentId}
-                contentContainerStyle={styles.teamList}
-                renderItem={({ item }) => {
-                  const memberStatusColor =
-                    item.checkedIn
-                      ? colors.success
-                      : item.status === 'CONFIRMED'
-                        ? colors.primary
-                        : item.status === 'DECLINED'
-                          ? colors.error
-                          : colors.warning;
-                  const memberStatusLabel =
-                    item.checkedIn
-                      ? 'Presente'
-                      : item.status === 'CONFIRMED'
-                        ? 'Confirmado'
-                        : item.status === 'DECLINED'
-                          ? 'Declinado'
-                          : 'Pendente';
-                  return (
-                    <View style={styles.teamMemberRow}>
-                      <View style={styles.teamMemberAvatar}>
-                        <Text style={styles.teamMemberAvatarText}>
-                          {item.memberName.charAt(0).toUpperCase()}
-                        </Text>
-                      </View>
-                      <View style={styles.teamMemberInfo}>
-                        <Text style={styles.teamMemberName}>{item.memberName}</Text>
-                        <Text style={styles.teamMemberRole}>{item.role}</Text>
-                      </View>
-                      <View style={[styles.statusBadge, { backgroundColor: memberStatusColor + '20' }]}>
-                        <View style={[styles.statusDot, { backgroundColor: memberStatusColor }]} />
-                        <Text style={[styles.statusText, { color: memberStatusColor }]}>
-                          {memberStatusLabel}
-                        </Text>
-                      </View>
-                    </View>
-                  );
-                }}
-              />
-            )}
+                  <View style={styles.teamMemberInfo}>
+                    <Text style={styles.teamMemberName}>{item.memberName}</Text>
+                    <Text style={styles.teamMemberRole}>{item.role}</Text>
+                  </View>
+                  <View style={[styles.statusBadge, { backgroundColor: memberStatusColor + '20' }]}>
+                    <View style={[styles.statusDot, { backgroundColor: memberStatusColor }]} />
+                    <Text style={[styles.statusText, { color: memberStatusColor }]}>
+                      {memberStatusLabel}
+                    </Text>
+                  </View>
+                </View>
+              );
+            })}
           </View>
-        </View>
-      </Modal>
+        )}
+      </Sheet>
 
-      {/* Modal de pedido de troca (4.6) */}
-      <Modal
+      {/* Pedido de troca (4.6) */}
+      <Sheet
         visible={!!swapModalRoster}
-        animationType="slide"
-        transparent
-        onRequestClose={() => setSwapModalRoster(null)}
+        onClose={() => setSwapModalRoster(null)}
+        title="Pedir troca"
+        dismissable={!swapSubmitting}
+        footer={
+          <Button
+            label="Enviar pedido de troca"
+            busyLabel="Enviando…"
+            loading={swapSubmitting}
+            onPress={handleRequestSwap}
+          />
+        }
       >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContainer}>
-            <View style={styles.modalHeader}>
-              <View style={styles.modalHeaderText}>
-                <Text style={styles.modalTitle}>Pedir troca</Text>
-                <Text style={styles.modalSubtitle}>
-                  {swapModalRoster?.eventTitle} · {swapModalRoster ? formatToBrazilianDate(swapModalRoster.eventDate, 'dd/MM/yyyy') : ''}
-                </Text>
-              </View>
-              <TouchableOpacity accessibilityRole="button" accessibilityLabel="Fechar" onPress={() => setSwapModalRoster(null)} style={styles.modalCloseButton}>
-                <Text style={styles.modalCloseText}>✕</Text>
-              </TouchableOpacity>
-            </View>
-
-            <View style={styles.swapModalBody}>
-              <Text style={styles.swapModalHint}>
-                O pedido fica aberto aos membros da sua pastoral. Quem aceitar assume a sua vaga —
-                com validação automática de conflito de horário.
-              </Text>
-              <TextInput
-                style={styles.swapModalInput}
-                placeholder="Mensagem (opcional) — ex.: Preciso viajar neste domingo, alguém cobre?"
-                placeholderTextColor={colors.textTertiary}
-                multiline
-                numberOfLines={3}
-                value={swapMessage}
-                onChangeText={setSwapMessage}
-              />
-              <TouchableOpacity
-                style={[styles.actionButton, styles.confirmButton, { marginTop: 12 }]}
-                disabled={swapSubmitting}
-                onPress={handleRequestSwap}
-              >
-                {swapSubmitting ? (
-                  <ActivityIndicator size="small" color="#fff" />
-                ) : (
-                  <Text style={styles.confirmButtonText}>Enviar pedido de troca</Text>
-                )}
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
+        <Text style={styles.modalSubtitle}>
+          {swapModalRoster ? `${swapModalRoster.eventTitle} · ${rosterWhenLabel(swapModalRoster)}` : ''}
+        </Text>
+        <Text style={styles.swapModalHint}>
+          O pedido vai para os colegas da sua pastoral, que recebem um aviso. Até alguém assumir, a
+          escala continua sendo sua. Quem assumir passa pela conferência automática de conflito de
+          horário.
+        </Text>
+        <TextInput
+          style={styles.swapModalInput}
+          placeholder="Mensagem (opcional) — ex.: Preciso viajar neste domingo, alguém cobre?"
+          placeholderTextColor={colors.placeholder}
+          accessibilityLabel="Mensagem para os colegas (opcional)"
+          multiline
+          numberOfLines={3}
+          value={swapMessage}
+          onChangeText={setSwapMessage}
+        />
+      </Sheet>
     </SafeAreaView>
   );
 }
@@ -960,6 +1104,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     statusDot: { width: 6, height: 6, borderRadius: 3, marginRight: 4 },
     statusText: { fontSize: 11, fontWeight: '600' },
     rosterDate: { fontSize: 14, color: colors.highlight, fontWeight: '500', marginBottom: 2 },
+    rosterDateLast: { marginBottom: 8 },
     rosterLocation: { fontSize: 13, color: colors.textSecondary, marginBottom: 8 },
     rosterPastoralContainer: {
       backgroundColor: colors.highlightLight,
@@ -974,36 +1119,37 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     actionButtons: { flexDirection: 'row', gap: 10 },
     actionButton: {
       flex: 1,
+      minHeight: MIN_TOUCH,
       paddingVertical: 10,
       borderRadius: 8,
       alignItems: 'center',
       justifyContent: 'center',
     },
-    confirmButton: { backgroundColor: colors.success },
-    confirmButtonText: { color: '#fff', fontWeight: '600', fontSize: 14 },
+    confirmButton: { backgroundColor: colors.successFill },
+    confirmButtonText: { color: colors.onFill, fontWeight: '600', fontSize: 14 },
     declineButton: { backgroundColor: 'transparent', borderWidth: 1, borderColor: colors.error },
     declineButtonText: { color: colors.error, fontWeight: '600', fontSize: 14 },
     rosterGroupLine: {
       fontSize: 12,
-      color: '#8a6d1b',
+      color: colors.warning,
       fontWeight: '700',
       marginTop: 4,
     },
     groupRespondButton: {
-      backgroundColor: '#8a6d1b',
+      backgroundColor: colors.warningFill,
     },
     groupRespondButtonText: {
-      color: '#fff',
+      color: colors.onFill,
       fontSize: 14,
       fontWeight: '700',
     },
     groupDeclineButton: {
       backgroundColor: 'transparent',
       borderWidth: 1,
-      borderColor: '#b03a2e',
+      borderColor: colors.error,
     },
     groupDeclineButtonText: {
-      color: '#b03a2e',
+      color: colors.error,
       fontSize: 14,
       fontWeight: '700',
     },
@@ -1024,6 +1170,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     declinedMessageText: { color: colors.error, fontWeight: '500', fontSize: 13 },
     teamButton: {
       marginTop: 10,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
       paddingVertical: 8,
       borderRadius: 8,
       borderWidth: 1,
@@ -1034,6 +1182,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     // Troca de escala (4.6)
     swapButton: {
       marginTop: 8,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
       paddingVertical: 8,
       borderRadius: 8,
       borderWidth: 1,
@@ -1058,11 +1208,10 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     swapCardDate: { fontSize: 13, color: colors.highlight, marginTop: 2 },
     swapCardMeta: { fontSize: 12, color: colors.textSecondary, marginTop: 2 },
     swapCardMessage: { fontSize: 13, color: colors.textSecondary, fontStyle: 'italic', marginTop: 6 },
-    swapModalBody: { padding: 20 },
     swapModalHint: { fontSize: 13, color: colors.textSecondary, marginBottom: 12, lineHeight: 19 },
     swapModalInput: {
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       borderRadius: 10,
       padding: 12,
       minHeight: 80,
@@ -1071,7 +1220,9 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.background,
     },
     emptyRostersCard: { backgroundColor: colors.card, borderRadius: 12, padding: 20, alignItems: 'center' },
-    emptyRostersText: { fontSize: 14, color: colors.textTertiary, textAlign: 'center' },
+    emptyRostersText: { fontSize: 14, color: colors.textSecondary, textAlign: 'center' },
+    stateCard: { backgroundColor: colors.card, borderRadius: 12 },
+    noticeSpacing: { marginBottom: 12 },
     historySectionHeader: {
       flexDirection: 'row',
       justifyContent: 'space-between',
@@ -1085,35 +1236,13 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       textTransform: 'uppercase',
       letterSpacing: 0.5,
     },
+    historyLoadButton: { minHeight: MIN_TOUCH, justifyContent: 'center', paddingHorizontal: 4 },
     historyLoadLink: { fontSize: 13, color: colors.primary, fontWeight: '700' },
-    // Modal
-    modalOverlay: {
-      flex: 1,
-      backgroundColor: 'rgba(0,0,0,0.5)',
-      justifyContent: 'flex-end',
-    },
-    modalContainer: {
-      backgroundColor: colors.surface,
-      borderTopLeftRadius: 20,
-      borderTopRightRadius: 20,
-      maxHeight: '75%',
-      paddingBottom: 32,
-    },
-    modalHeader: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      padding: 20,
-      borderBottomWidth: 1,
-      borderBottomColor: colors.border,
-    },
-    modalHeaderText: { flex: 1 },
-    modalTitle: { fontSize: 17, fontWeight: 'bold', color: colors.text },
-    modalSubtitle: { fontSize: 13, color: colors.textSecondary, marginTop: 2 },
-    modalCloseButton: { padding: 4 },
-    modalCloseText: { fontSize: 18, color: colors.textSecondary },
+    // Folhas (Sheet)
+    modalSubtitle: { fontSize: 13, color: colors.textSecondary, marginBottom: 12 },
     modalLoading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', padding: 32, gap: 10 },
     // Skeleton
-    skeletonContainer: { padding: 16, gap: 16 },
+    skeletonContainer: { paddingVertical: 8, gap: 16 },
     skeletonRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
     skeletonAvatar: {
       width: 40,
@@ -1134,7 +1263,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.border,
     },
     // Team list
-    teamList: { paddingHorizontal: 16, paddingTop: 8 },
+    teamList: { paddingTop: 4 },
     teamMemberRow: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -1151,7 +1280,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       justifyContent: 'center',
       alignItems: 'center',
     },
-    teamMemberAvatarText: { color: '#fff', fontWeight: 'bold', fontSize: 16 },
+    teamMemberAvatarText: { color: colors.onPrimary, fontWeight: 'bold', fontSize: 16 },
     teamMemberInfo: { flex: 1 },
     teamMemberName: { fontSize: 15, fontWeight: '600', color: colors.text },
     teamMemberRole: { fontSize: 12, color: colors.textSecondary, marginTop: 2, fontStyle: 'italic' },

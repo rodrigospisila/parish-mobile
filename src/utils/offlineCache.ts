@@ -41,12 +41,13 @@ export async function writeCache<T>(key: string, data: T): Promise<void> {
 /**
  * Executa `fetcher` (rede). Em sucesso, atualiza o cache e retorna os dados
  * marcando `fromCache: false`. Em falha, retorna o cache (se houver) com
- * `fromCache: true` e `cachedAt`; se não houver cache, relança o erro.
+ * `fromCache: true`, `cachedAt` e o `error` que levou ao cache (a tela escolhe
+ * "Sem conexão" × "Não foi possível atualizar"); se não houver cache, relança o erro.
  */
 export async function cachedFetch<T>(
   key: string,
   fetcher: () => Promise<T>,
-): Promise<{ data: T; fromCache: boolean; cachedAt?: number }> {
+): Promise<{ data: T; fromCache: boolean; cachedAt?: number; error?: unknown }> {
   try {
     const fresh = await fetcher();
     await writeCache(key, fresh);
@@ -60,7 +61,7 @@ export async function cachedFetch<T>(
     }
     const cached = await readCache<T>(key);
     if (cached) {
-      return { data: cached.data, fromCache: true, cachedAt: cached.cachedAt };
+      return { data: cached.data, fromCache: true, cachedAt: cached.cachedAt, error };
     }
     throw error;
   }

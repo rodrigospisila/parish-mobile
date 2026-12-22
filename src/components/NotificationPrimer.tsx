@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, Modal, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Modal, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import { useColors } from '../context/ThemeContext';
@@ -24,6 +25,8 @@ let shownThisSession = false;
 export default function NotificationPrimer({ enabled }: { enabled: boolean }) {
   const colors = useColors();
   const styles = createStyles(colors);
+  // Android edge-to-edge: o Modal desenha sob as barras do sistema
+  const insets = useSafeAreaInsets();
   const { permissionChecked, permissionStatus, requestPermission } = useNotifications();
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -72,33 +75,42 @@ export default function NotificationPrimer({ enabled }: { enabled: boolean }) {
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={later}>
       <View style={styles.backdrop}>
-        <View style={styles.card} accessibilityViewIsModal>
-          <View style={styles.iconWrap}>
-            <Ionicons name="notifications-outline" size={30} color={colors.primary} />
+        {/* Rola com a fonte do sistema bem aumentada: os botões nunca saem da tela */}
+        <ScrollView
+          contentContainerStyle={[
+            styles.scrollContent,
+            { paddingTop: insets.top + 20, paddingBottom: insets.bottom + 20 },
+          ]}
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={styles.card} accessibilityViewIsModal>
+            <View style={styles.iconWrap}>
+              <Ionicons name="notifications-outline" size={30} color={colors.primary} />
+            </View>
+            <Text style={styles.title} accessibilityRole="header">
+              Avisos de escala, catequese e da sua paróquia
+            </Text>
+            <Text style={styles.body}>
+              Quer ser avisado(a) quando for escalado(a), quando a catequese mandar recado e quando a paróquia
+              publicar um aviso ou mudar um horário? Você pode desligar quando quiser no Perfil.
+            </Text>
+            <TouchableOpacity
+              style={styles.primaryBtn}
+              onPress={() => void accept()}
+              disabled={busy}
+              accessibilityRole="button"
+            >
+              {busy ? (
+                <ActivityIndicator color={colors.onPrimary} />
+              ) : (
+                <Text style={styles.primaryBtnText}>Ativar avisos</Text>
+              )}
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.secondaryBtn} onPress={later} disabled={busy} accessibilityRole="button">
+              <Text style={styles.secondaryBtnText}>Agora não</Text>
+            </TouchableOpacity>
           </View>
-          <Text style={styles.title} accessibilityRole="header">
-            Avisos de escala, catequese e da sua paróquia
-          </Text>
-          <Text style={styles.body}>
-            Quer ser avisado(a) quando for escalado(a), quando a catequese mandar recado e quando a paróquia
-            publicar um aviso ou mudar um horário? Você pode desligar quando quiser no Perfil.
-          </Text>
-          <TouchableOpacity
-            style={styles.primaryBtn}
-            onPress={() => void accept()}
-            disabled={busy}
-            accessibilityRole="button"
-          >
-            {busy ? (
-              <ActivityIndicator color={colors.textInverse} />
-            ) : (
-              <Text style={styles.primaryBtnText}>Ativar avisos</Text>
-            )}
-          </TouchableOpacity>
-          <TouchableOpacity style={styles.secondaryBtn} onPress={later} disabled={busy} accessibilityRole="button">
-            <Text style={styles.secondaryBtnText}>Agora não</Text>
-          </TouchableOpacity>
-        </View>
+        </ScrollView>
       </View>
     </Modal>
   );
@@ -109,9 +121,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     backdrop: {
       flex: 1,
       backgroundColor: 'rgba(11, 28, 44, 0.72)',
-      justifyContent: 'center',
-      padding: 20,
     },
+    scrollContent: { flexGrow: 1, justifyContent: 'center', paddingHorizontal: 20 },
     card: { backgroundColor: colors.card, borderRadius: 16, padding: 20 },
     iconWrap: {
       width: 56,
@@ -129,9 +140,11 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.primary,
       borderRadius: 12,
       paddingVertical: 14,
+      minHeight: 48,
       alignItems: 'center',
+      justifyContent: 'center',
     },
-    primaryBtnText: { color: colors.textInverse, fontSize: 16, fontWeight: '800' },
-    secondaryBtn: { paddingVertical: 12, alignItems: 'center', marginTop: 4 },
+    primaryBtnText: { color: colors.onPrimary, fontSize: 16, fontWeight: '800' },
+    secondaryBtn: { minHeight: 44, paddingVertical: 12, alignItems: 'center', justifyContent: 'center', marginTop: 4 },
     secondaryBtnText: { color: colors.textSecondary, fontSize: 15, fontWeight: '600' },
   });

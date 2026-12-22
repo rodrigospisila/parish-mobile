@@ -3,8 +3,11 @@ import * as Device from 'expo-device';
 import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import api from '../config/api';
+import { TITHE_HIDDEN } from '../config/storeRules';
+import { isTitheNotification } from '../utils/notificationRoute';
 import { Event } from './eventService';
-import { MassSchedule, eventTypeLabels } from '../types';
+import { MassSchedule, eventTypeLabels, massScheduleTypeLabels } from '../types';
 import { descreverRecorrencia, ehMensal } from '../utils/recorrencia';
 import { chaveDataCivil, dataCivilComHora, formatarDataCivil } from '../utils/dataCivil';
 import { proximaOcorrenciaValida, suspensaoNoDia, suspensoesDe } from '../utils/suspensoes';
@@ -109,14 +112,6 @@ interface ScheduledNotification {
   eventId: string;
   scheduledTime: string;
 }
-
-const massScheduleTypeLabels: Record<string, string> = {
-  MASS: 'Missa',
-  WORD_CELEBRATION: 'Celebração da Palavra',
-  CONFESSION: 'Confissão',
-  ADORATION: 'Adoração',
-  ROSARY: 'Terço',
-};
 
 const weekdayLabels = [
   'Domingo',
@@ -302,8 +297,14 @@ export const scheduleEventNotification = async (
 ): Promise<string | null> => {
   try {
     const settings = await loadNotificationSettings();
-    
+
     if (!settings.enabled || !settings.eventReminders) {
+      return null;
+    }
+
+    // Cancelado não acontece; rascunho ainda não foi anunciado (o lembrete do
+    // servidor também ignora os dois)
+    if (event.status === 'CANCELLED' || event.status === 'DRAFT') {
       return null;
     }
 
@@ -322,7 +323,7 @@ export const scheduleEventNotification = async (
     const notificationId = await Notifications.scheduleNotificationAsync({
       content: {
         title: `📅 ${eventTypeLabel} em ${timeLabel}`,
-        body: `${event.title} - ${event.location}`,
+        body: event.location ? `${event.title} - ${event.location}` : event.title,
         data: { eventId: event.id, type: 'event_reminder' },
         sound: true,
       },
@@ -466,6 +467,8 @@ export const scheduleMassScheduleNotification = async (
     );
 
     const weekdayLabel = weekdayLabels[schedule.dayOfWeek] || 'Dia';
+    // WEEKLY existe no iOS e no Android (CALENDAR é só do iOS: no Android dava
+    // erro e o lembrete da missa favorita nunca era agendado). 1 = domingo.
     return await Notifications.scheduleNotificationAsync({
       content: {
         title: `${typeLabel} em ${timeLabel}`,
@@ -476,68 +479,15 @@ export const scheduleMassScheduleNotification = async (
         sound: true,
       },
       trigger: {
-        type: Notifications.SchedulableTriggerInputTypes.CALENDAR,
+        type: Notifications.SchedulableTriggerInputTypes.WEEKLY,
         weekday: reminderDay + 1,
         hour: reminderHour,
         minute: reminderMinute,
-        repeats: true,
         channelId: 'events',
       },
     });
   } catch (error) {
     console.error('Erro ao agendar notificação de missa fixa:', error);
-    return null;
-  }
-};
-
-/**
- * Agenda notificação de lembrete de escala
- */
-export const scheduleRosterNotification = async (
-  event: Event,
-  pastoralName: string,
-  responsibilities: string,
-  minutesBefore: number = 120 // 2 horas antes por padrão
-): Promise<string | null> => {
-  try {
-    const settings = await loadNotificationSettings();
-    
-    if (!settings.enabled || !settings.rosterReminders) {
-      return null;
-    }
-
-    const eventDate = new Date(event.startDate);
-    const notificationDate = new Date(eventDate.getTime() - minutesBefore * 60 * 1000);
-
-    if (notificationDate <= new Date()) {
-      return null;
-    }
-
-    const timeLabel = formatLeadTime(minutesBefore);
-
-    const notificationId = await Notifications.scheduleNotificationAsync({
-      content: {
-        title: `⏰ Você está escalado(a) em ${timeLabel}!`,
-        body: `${pastoralName}: ${responsibilities}\n${event.title} - ${event.location}`,
-        data: { eventId: event.id, type: 'roster_reminder' },
-        sound: true,
-      },
-      trigger: {
-        type: Notifications.SchedulableTriggerInputTypes.DATE,
-        date: notificationDate,
-        channelId: 'rosters',
-      },
-    });
-
-    await saveScheduledNotification({
-      id: notificationId,
-      eventId: event.id,
-      scheduledTime: notificationDate.toISOString(),
-    });
-
-    return notificationId;
-  } catch (error) {
-    console.error('Erro ao agendar notificação de escala:', error);
     return null;
   }
 };
@@ -627,6 +577,49 @@ export const sendTestNotification = async (): Promise<void> => {
     },
     trigger: null, // Envia imediatamente
   });
+};
+
+/**
+ * Central de avisos: quando a pessoa abriu a lista pela última vez (ms; 0 =
+ * nunca). Avisos mais novos que isso são "novos" (o servidor ainda não guarda
+ * lido/não lido) — a tela marca e o sino do Início pode contar.
+ */
+const NOTICES_LAST_SEEN_KEY = '@parish:notices:lastSeenAt';
+
+export const getNoticesLastSeenAt = async (): Promise<number> => {
+  try {
+    const stored = Number(await AsyncStorage.getItem(NOTICES_LAST_SEEN_KEY));
+    return Number.isFinite(stored) && stored > 0 ? stored : 0;
+  } catch {
+    return 0;
+  }
+};
+
+export const markNoticesSeen = async (at: number = Date.now()): Promise<void> => {
+  await AsyncStorage.setItem(NOTICES_LAST_SEEN_KEY, String(at)).catch(() => undefined);
+};
+
+/**
+ * Quantos avisos chegaram depois da última abertura da central (sino do
+ * Início). Nunca abriu = 0 (sem número enorme no primeiro uso); falha de rede
+ * = 0 (o sino só perde o número). No iOS os avisos do dízimo não contam: a
+ * central também os esconde.
+ */
+export const countUnseenNotices = async (): Promise<number> => {
+  const lastSeenAt = await getNoticesLastSeenAt();
+  if (!lastSeenAt) return 0;
+  try {
+    const { data } = await api.get<Array<{ type?: string; createdAt?: string; data?: Record<string, unknown> | null }>>(
+      '/notifications/mine',
+    );
+    return (Array.isArray(data) ? data : []).filter((notice) => {
+      if (TITHE_HIDDEN && isTitheNotification(notice.data, notice.type)) return false;
+      const createdAt = notice.createdAt ? new Date(notice.createdAt).getTime() : 0;
+      return createdAt > lastSeenAt;
+    }).length;
+  } catch {
+    return 0;
+  }
 };
 
 // ============================================

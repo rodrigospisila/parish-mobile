@@ -83,11 +83,20 @@ export default function CommunityCard({
           onPress={onToggleFavorite}
           hitSlop={10}
           style={styles.iconBtn}
-          accessibilityLabel={favorite ? 'Remover dos favoritos' : 'Adicionar aos favoritos'}
+          accessibilityRole="button"
+          accessibilityState={{ selected: favorite }}
+          accessibilityLabel={favorite ? 'Tirar das igrejas salvas' : 'Salvar igreja'}
+          accessibilityHint="Igreja salva fica em dourado no mapa e no topo da lista deste aparelho"
         >
           <FontAwesome5 name="star" solid={favorite} size={17} color={favorite ? colors.gold : colors.textTertiary} />
         </TouchableOpacity>
-        <TouchableOpacity onPress={onClose} hitSlop={10} style={styles.iconBtn} accessibilityLabel="Fechar">
+        <TouchableOpacity
+          onPress={onClose}
+          hitSlop={10}
+          style={styles.iconBtn}
+          accessibilityRole="button"
+          accessibilityLabel="Fechar"
+        >
           <FontAwesome5 name="times" size={17} color={colors.textSecondary} />
         </TouchableOpacity>
       </View>
@@ -95,8 +104,8 @@ export default function CommunityCard({
       <View style={styles.badges}>
         {!!dist && (
           <View style={[styles.badge, { backgroundColor: colors.primary }]}>
-            <FontAwesome5 name="location-arrow" size={9} color="#fff" />
-            <Text style={[styles.badgeText, { color: '#fff' }]}>{dist}</Text>
+            <FontAwesome5 name="location-arrow" size={9} color={colors.onPrimary} />
+            <Text style={[styles.badgeText, { color: colors.onPrimary }]}>{dist}</Text>
           </View>
         )}
         {c.verified && !c.approximate && (
@@ -161,11 +170,21 @@ export default function CommunityCard({
       </View>
 
       <View style={styles.actions}>
-        <TouchableOpacity style={[styles.btn, styles.btnPrimary]} onPress={onDirections} activeOpacity={0.85}>
-          <FontAwesome5 name="directions" size={14} color="#fff" />
-          <Text style={[styles.btnText, { color: '#fff' }]}>Como chegar</Text>
+        <TouchableOpacity
+          style={[styles.btn, styles.btnPrimary]}
+          onPress={onDirections}
+          activeOpacity={0.85}
+          accessibilityRole="button"
+        >
+          <FontAwesome5 name="directions" size={14} color={colors.onPrimary} />
+          <Text style={[styles.btnText, { color: colors.onPrimary }]}>Como chegar</Text>
         </TouchableOpacity>
-        <TouchableOpacity style={[styles.btn, styles.btnGhost]} onPress={onOpen} activeOpacity={0.85}>
+        <TouchableOpacity
+          style={[styles.btn, styles.btnGhost]}
+          onPress={onOpen}
+          activeOpacity={0.85}
+          accessibilityRole="button"
+        >
           <FontAwesome5 name="info-circle" size={14} color={colors.primary} />
           <Text style={[styles.btnText, { color: colors.primary }]}>Ver comunidade</Text>
         </TouchableOpacity>
@@ -226,7 +245,8 @@ function createStyles(colors: ThemeColors) {
     },
     approxText: { flex: 1, fontSize: 12.5, color: colors.text, fontWeight: '600' },
     masses: { marginTop: 12, gap: 7 },
-    massRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+    // Quebra a linha com fonte grande: horário + tipo + selos não cabem lado a lado
+    massRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
     dot: { width: 8, height: 8, borderRadius: 4 },
     massText: { fontSize: 14, color: colors.text, fontWeight: '600' },
     massTextOff: { color: colors.textTertiary, textDecorationLine: 'line-through', fontWeight: '600' },
@@ -256,7 +276,7 @@ function createStyles(colors: ThemeColors) {
       borderRadius: 6,
       overflow: 'hidden',
     },
-    noMass: { fontSize: 13, color: colors.textTertiary, fontStyle: 'italic' },
+    noMass: { fontSize: 13, color: colors.textSecondary, fontStyle: 'italic' },
     actions: { flexDirection: 'row', gap: 10, marginTop: 14 },
     btn: {
       flex: 1,

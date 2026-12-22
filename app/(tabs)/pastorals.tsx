@@ -1,6 +1,6 @@
 import { useFocusEffect } from '@react-navigation/native';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { View, Text, StyleSheet, ActivityIndicator, Alert, TouchableOpacity, Modal, ScrollView, FlatList, RefreshControl } from 'react-native';
+import { View, Text, StyleSheet, ActivityIndicator, Alert, TouchableOpacity, FlatList, RefreshControl } from 'react-native';
 // SafeAreaView da safe-area-context: o do react-native só vale no iOS (no Android
 // com edge-to-edge o topo ficava sob o relógio/bateria)
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -9,6 +9,7 @@ import { useCommunity } from '../../src/context/CommunityContext';
 import { useEntitlements, usePlanLock } from '../../src/context/EntitlementsContext';
 import PlanLockedState from '../../src/components/PlanLockedState';
 import { useColors } from '../../src/context/ThemeContext';
+import { Button, ErrorState, HIT_SLOP_SMALL, Notice, Sheet, describeLoadError } from '../../src/components/ui';
 import {
   Pastoral,
   Member,
@@ -51,7 +52,7 @@ export default function PastoralsScreen() {
             try {
               await requestJoinPastoral(pastoral.id);
               await loadJoinInfo();
-              Alert.alert('Pedido enviado 🙌', 'A coordenação da pastoral foi avisada.');
+              Alert.alert('Pedido enviado', 'A coordenação da pastoral foi avisada.');
             } catch (error: any) {
               Alert.alert('Não foi possível', error?.message ?? 'Tente novamente.');
             } finally {
@@ -65,6 +66,7 @@ export default function PastoralsScreen() {
   const colors = useColors();
   const [pastorals, setPastorals] = useState<Pastoral[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [selectedPastoral, setSelectedPastoral] = useState<Pastoral | null>(null);
   const [isModalVisible, setIsModalVisible] = useState(false);
 
@@ -90,12 +92,15 @@ export default function PastoralsScreen() {
       try {
         const data = await getPastorals(communityId);
         setPastorals(data);
+        setLoadError(null);
         trackPlan(null);
       } catch (error) {
-        // Fora do plano: a tela mostra o estado calmo, sem Alert de erro
+        // Fora do plano: a tela mostra o estado calmo, sem aviso de erro
         if (trackPlan(error)) return;
-        Alert.alert('Erro', 'Não foi possível carregar as pastorais.');
         console.error(error);
+        setLoadError(error);
+        // Carga ao abrir (ou troca de comunidade): não mostra a lista de antes como atual
+        if (!refresh) setPastorals([]);
       } finally {
         setIsLoading(false);
         setIsRefreshing(false);
@@ -146,6 +151,8 @@ export default function PastoralsScreen() {
           style={styles.pastoralCardTop}
           onPress={() => openPastoralDetails(item)}
           activeOpacity={0.7}
+          accessibilityRole="button"
+          accessibilityHint="Mostra a coordenação e os membros"
         >
           <View style={[styles.pastoralIcon, { backgroundColor: getPastoralColor(index) }]}>
             <Text style={styles.pastoralIconText}>{item.name.charAt(0)}</Text>
@@ -173,16 +180,18 @@ export default function PastoralsScreen() {
         {state === 'member' ? (
           <Text style={styles.joinState}>✓ Você participa</Text>
         ) : state === 'pending' ? (
-          <Text style={styles.joinState}>⏳ Pedido enviado — aguardando a coordenação</Text>
+          <Text style={styles.joinState}>Pedido enviado — aguardando a coordenação</Text>
         ) : (
           <TouchableOpacity
             style={styles.joinBtn}
             disabled={joiningId === item.id}
             onPress={() => handleJoin(item)}
-            hitSlop={6}
+            hitSlop={HIT_SLOP_SMALL}
+            accessibilityRole="button"
+            accessibilityLabel={`${state === 'rejected' ? 'Pedir novamente para participar' : 'Quero participar'} da pastoral ${item.name}`}
           >
             <Text style={styles.joinBtnText}>
-              {joiningId === item.id ? 'Enviando...' : state === 'rejected' ? '🙋 Pedir novamente' : '🙋 Quero participar'}
+              {joiningId === item.id ? 'Enviando...' : state === 'rejected' ? 'Pedir novamente' : 'Quero participar'}
             </Text>
           </TouchableOpacity>
         )}
@@ -248,11 +257,23 @@ export default function PastoralsScreen() {
     <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
       <View style={styles.container}>
         <View style={styles.header}>
-          <Text style={styles.title}>Pastorais</Text>
-          <Text style={styles.subtitle}>
-            {pastorals.length} {pastorals.length === 1 ? 'pastoral' : 'pastorais'} na sua comunidade
-          </Text>
+          <Text style={styles.title} accessibilityRole="header">Pastorais</Text>
+          {loadError && pastorals.length === 0 ? null : (
+            <Text style={styles.subtitle}>
+              {pastorals.length} {pastorals.length === 1 ? 'pastoral' : 'pastorais'} na sua comunidade
+            </Text>
+          )}
         </View>
+
+        {loadError && pastorals.length > 0 ? (
+          <Notice
+            tone="warning"
+            message={`${describeLoadError(loadError).title}. Mostrando as pastorais carregadas antes.`}
+            actionLabel="Tentar de novo"
+            onAction={() => void loadPastorals(true)}
+            style={styles.noticeSpacing}
+          />
+        ) : null}
 
         <FlatList
           data={pastorals}
@@ -271,65 +292,50 @@ export default function PastoralsScreen() {
             />
           }
           ListEmptyComponent={
-            <View style={styles.emptyState}>
-              <Text style={styles.emptyStateText}>Nenhuma pastoral cadastrada.</Text>
-            </View>
+            loadError ? (
+              <ErrorState compact error={loadError} onRetry={() => void loadPastorals()} />
+            ) : (
+              <View style={styles.emptyState}>
+                <Text style={styles.emptyStateText}>Nenhuma pastoral cadastrada.</Text>
+              </View>
+            )
           }
         />
 
-        {/* Modal de Detalhes da Pastoral */}
-        <Modal
+        {/* Detalhes da pastoral */}
+        <Sheet
           visible={isModalVisible}
-          animationType="slide"
-          transparent={true}
-          onRequestClose={closePastoralDetails}
+          onClose={closePastoralDetails}
+          title={selectedPastoral?.name ?? 'Pastoral'}
+          footer={<Button label="Fechar" variant="secondary" onPress={closePastoralDetails} />}
         >
-          <View style={styles.modalOverlay}>
-            <View style={styles.modalContent}>
-              <ScrollView showsVerticalScrollIndicator={false}>
-                {selectedPastoral && (
-                  <>
-                    <View style={styles.modalHeader}>
-                      <View style={styles.modalTitleContainer}>
-                        <Text style={styles.modalTitle}>{selectedPastoral.name}</Text>
-                      </View>
-                      <TouchableOpacity accessibilityRole="button" accessibilityLabel="Fechar" onPress={closePastoralDetails} style={styles.closeButton}>
-                        <Text style={styles.closeButtonText}>✕</Text>
-                      </TouchableOpacity>
-                    </View>
+          {selectedPastoral && (
+            <>
+              {selectedPastoral.description && (
+                <View style={styles.modalSection}>
+                  <Text style={styles.modalSectionTitle} accessibilityRole="header">Sobre</Text>
+                  <Text style={styles.modalDescription}>{selectedPastoral.description}</Text>
+                </View>
+              )}
 
-                    {selectedPastoral.description && (
-                      <View style={styles.modalSection}>
-                        <Text style={styles.modalSectionTitle}>📝 Sobre</Text>
-                        <Text style={styles.modalDescription}>{selectedPastoral.description}</Text>
-                      </View>
-                    )}
+              {selectedPastoral.coordinator && (
+                <View style={styles.modalSection}>
+                  <Text style={styles.modalSectionTitle} accessibilityRole="header">Coordenação</Text>
+                  {renderMemberItem(selectedPastoral.coordinator, true)}
+                </View>
+              )}
 
-                    {selectedPastoral.coordinator && (
-                      <View style={styles.modalSection}>
-                        <Text style={styles.modalSectionTitle}>👤 Coordenação</Text>
-                        {renderMemberItem(selectedPastoral.coordinator, true)}
-                      </View>
-                    )}
-
-                    <View style={styles.modalSection}>
-                      <Text style={styles.modalSectionTitle}>
-                        👥 Membros ({selectedPastoral.members.length})
-                      </Text>
-                      {selectedPastoral.members
-                        .filter((m) => m.id !== selectedPastoral.coordinator?.id)
-                        .map((member) => renderMemberItem(member))}
-                    </View>
-
-                    <TouchableOpacity style={styles.modalCloseButton} onPress={closePastoralDetails}>
-                      <Text style={styles.modalCloseButtonText}>Fechar</Text>
-                    </TouchableOpacity>
-                  </>
-                )}
-              </ScrollView>
-            </View>
-          </View>
-        </Modal>
+              <View style={styles.modalSection}>
+                <Text style={styles.modalSectionTitle} accessibilityRole="header">
+                  Membros ({selectedPastoral.members.length})
+                </Text>
+                {selectedPastoral.members
+                  .filter((m) => m.id !== selectedPastoral.coordinator?.id)
+                  .map((member) => renderMemberItem(member))}
+              </View>
+            </>
+          )}
+        </Sheet>
       </View>
     </SafeAreaView>
   );
@@ -425,7 +431,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     pastoralMetaText: {
       fontSize: 12,
-      color: colors.textTertiary,
+      color: colors.textSecondary,
       marginRight: 5,
     },
     pastoralCardTop: { flexDirection: 'row', alignItems: 'center' },
@@ -439,6 +445,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 999,
       paddingHorizontal: 12,
       paddingVertical: 5,
+      minHeight: 36,
+      justifyContent: 'center',
     },
     joinBtnText: { fontSize: 12.5, fontWeight: '700', color: colors.primary },
     chevron: {
@@ -454,43 +462,10 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     emptyStateText: {
       fontSize: 16,
-      color: colors.textTertiary,
+      color: colors.textSecondary,
     },
-    // Modal Styles
-    modalOverlay: {
-      flex: 1,
-      backgroundColor: colors.overlay,
-      justifyContent: 'flex-end',
-    },
-    modalContent: {
-      backgroundColor: colors.modalBackground,
-      borderTopLeftRadius: 20,
-      borderTopRightRadius: 20,
-      padding: 20,
-      maxHeight: '85%',
-    },
-    modalHeader: {
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      alignItems: 'flex-start',
-      marginBottom: 20,
-    },
-    modalTitleContainer: {
-      flex: 1,
-      marginRight: 15,
-    },
-    modalTitle: {
-      fontSize: 24,
-      fontWeight: 'bold',
-      color: colors.text,
-    },
-    closeButton: {
-      padding: 5,
-    },
-    closeButtonText: {
-      fontSize: 20,
-      color: colors.textTertiary,
-    },
+    noticeSpacing: { marginHorizontal: 15, marginTop: 10 },
+    // Folha de detalhes
     modalSection: {
       marginBottom: 20,
     },
@@ -526,7 +501,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.highlight,
     },
     memberAvatarText: {
-      color: '#fff',
+      color: colors.onPrimary,
       fontWeight: 'bold',
       fontSize: 16,
     },
@@ -566,17 +541,5 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       fontSize: 12,
       color: colors.textTertiary,
       marginTop: 2,
-    },
-    modalCloseButton: {
-      backgroundColor: colors.primary,
-      padding: 15,
-      borderRadius: 10,
-      alignItems: 'center',
-      marginTop: 10,
-    },
-    modalCloseButtonText: {
-      color: '#fff',
-      fontSize: 16,
-      fontWeight: '600',
     },
   });

@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Alert, Keyboard, StyleSheet, TextInput, View } from 'react-native';
+import { Alert, Keyboard, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useAuth } from '../src/context/AuthContext';
 import {
@@ -11,6 +11,7 @@ import {
   AuthScreen,
   authErrorMessage,
   useAnnouncedError,
+  useAuthPalette,
 } from '../src/components/auth';
 
 const MIN_LENGTH = 8;
@@ -27,6 +28,7 @@ export default function ChangePasswordScreen() {
   const router = useRouter();
   const { user, changePassword, signOut } = useAuth();
   const forced = !!user?.forcePasswordChange;
+  const { colors } = useAuthPalette();
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -82,8 +84,13 @@ export default function ChangePasswordScreen() {
     }
   };
 
+  // Pela tela Segurança é uma tela interna: cabeçalho compacto, sem repetir o título do cartão
   return (
-    <AuthScreen subtitle="Trocar a senha" onBack={forced || isLoading ? undefined : leave}>
+    <AuthScreen
+      subtitle={forced ? 'Trocar a senha' : undefined}
+      compact={forced ? undefined : true}
+      onBack={forced || isLoading ? undefined : leave}
+    >
       <AuthCard
         icon="lock"
         title={forced ? 'Crie a sua senha' : 'Trocar a senha'}
@@ -153,6 +160,11 @@ export default function ChangePasswordScreen() {
             <AuthLink label="Cancelar" onPress={leave} disabled={isLoading} accessibilityRole="button" />
           )}
         </View>
+        {!forced && (
+          <Text style={[styles.help, { color: colors.textSecondary }]}>
+            Não lembra a senha atual? Saia da conta e use "Esqueci minha senha" na tela de entrada.
+          </Text>
+        )}
       </AuthCard>
     </AuthScreen>
   );
@@ -160,4 +172,5 @@ export default function ChangePasswordScreen() {
 
 const styles = StyleSheet.create({
   footer: { flexDirection: 'row', justifyContent: 'center', marginTop: 4 },
+  help: { fontSize: 14, lineHeight: 20, textAlign: 'center', marginTop: 8 },
 });

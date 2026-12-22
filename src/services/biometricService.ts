@@ -146,9 +146,14 @@ export const biometricService = {
    * biometria para gravar. Lança se o aparelho não conseguir guardar
    * protegido — aí a biometria NÃO é ativada.
    */
-  async enable(login: string, password: string, userId?: string): Promise<void> {
+  async enable(
+    login: string,
+    password: string,
+    userId?: string,
+    prompt = 'Confirme para ativar a entrada sem senha',
+  ): Promise<void> {
     const value: StoredCredentials = { login, password, ...(userId ? { userId } : {}) };
-    await protectedSet(PROTECTED_KEY, JSON.stringify(value), 'Confirme para ativar a entrada sem senha');
+    await protectedSet(PROTECTED_KEY, JSON.stringify(value), prompt);
     await deleteLegacy();
     await AsyncStorage.multiSet([
       [ENABLED_KEY, '1'],
@@ -201,6 +206,27 @@ export const biometricService = {
       await this.enable(login, password, owner?.userId);
     } catch {
       // Sem conseguir regravar protegido: desliga (a senha antiga não serve mais)
+      await this.disable();
+    }
+  },
+
+  /**
+   * O e-mail ou o celular da conta mudou (Perfil › Meus dados). Se a biometria
+   * entra justamente pelo dado que mudou, regrava com o novo — senão o próximo
+   * "Entrar com Face ID" usaria o antigo, seria recusado e desligaria a
+   * biometria como se a senha tivesse mudado. A senha é a que a troca já pediu.
+   */
+  async updateLogin(changed: { email?: string; phone?: string }, password: string): Promise<void> {
+    if (!(await this.isEnabled())) return;
+    const owner = await readOwner();
+    const login = owner?.login ?? (await readLegacy())?.login;
+    if (!login) return;
+    const next = login.includes('@') ? changed.email : changed.phone;
+    if (!next) return;
+    try {
+      await this.enable(next, password, owner?.userId, 'Confirme para continuar entrando sem senha');
+    } catch {
+      // Sem conseguir regravar protegido: desliga (o login antigo não serve mais)
       await this.disable();
     }
   },

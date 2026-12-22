@@ -266,7 +266,7 @@ export default function SuggestCorrectionScreen() {
       <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
         <View style={styles.doneBox}>
           <View style={styles.doneIcon}>
-            <FontAwesome5 name="check" size={28} color="#fff" />
+            <FontAwesome5 name="check" size={28} color={colors.onFill} />
           </View>
           <Text style={styles.doneTitle}>Obrigado!</Text>
           <Text style={styles.doneText}>
@@ -291,7 +291,13 @@ export default function SuggestCorrectionScreen() {
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
       <View style={styles.header}>
-        <TouchableOpacity style={styles.headerBtn} onPress={goBack} hitSlop={10} accessibilityLabel="Voltar">
+        <TouchableOpacity
+          style={styles.headerBtn}
+          onPress={goBack}
+          hitSlop={10}
+          accessibilityRole="button"
+          accessibilityLabel="Voltar"
+        >
           <FontAwesome5 name="arrow-left" size={17} color={colors.text} />
         </TouchableOpacity>
         <Text style={styles.headerTitle} numberOfLines={1}>
@@ -326,7 +332,7 @@ export default function SuggestCorrectionScreen() {
                 accessibilityState={{ selected: active }}
               >
                 <View style={[styles.optionIcon, active && { backgroundColor: colors.primary }]}>
-                  <FontAwesome5 name={o.icon as never} size={14} color={active ? '#fff' : colors.primary} />
+                  <FontAwesome5 name={o.icon as never} size={14} color={active ? colors.onPrimary : colors.primary} />
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={styles.optionTitle}>{o.title}</Text>
@@ -345,9 +351,9 @@ export default function SuggestCorrectionScreen() {
             <View style={styles.block}>
               <TouchableOpacity style={styles.gpsBtn} onPress={captureGps} disabled={locating} activeOpacity={0.85}>
                 {locating ? (
-                  <ActivityIndicator color="#fff" size="small" />
+                  <ActivityIndicator color={colors.onPrimary} size="small" />
                 ) : (
-                  <FontAwesome5 name="crosshairs" size={15} color="#fff" />
+                  <FontAwesome5 name="crosshairs" size={15} color={colors.onPrimary} />
                 )}
                 <Text style={styles.gpsBtnText}>
                   {gps ? 'Capturar de novo' : 'Estou na igreja agora — usar meu GPS'}
@@ -370,7 +376,12 @@ export default function SuggestCorrectionScreen() {
                       </Text>
                     )}
                   </View>
-                  <TouchableOpacity onPress={() => setGps(null)} hitSlop={8} accessibilityLabel="Descartar posição">
+                  <TouchableOpacity
+                    onPress={() => setGps(null)}
+                    hitSlop={15}
+                    accessibilityRole="button"
+                    accessibilityLabel="Descartar posição"
+                  >
                     <FontAwesome5 name="times" size={14} color={colors.textTertiary} />
                   </TouchableOpacity>
                 </View>
@@ -383,7 +394,12 @@ export default function SuggestCorrectionScreen() {
                       {mapPick.latitude.toFixed(6)}, {mapPick.longitude.toFixed(6)}
                     </Text>
                   </View>
-                  <TouchableOpacity onPress={() => setMapPick(null)} hitSlop={8} accessibilityLabel="Descartar lugar marcado">
+                  <TouchableOpacity
+                    onPress={() => setMapPick(null)}
+                    hitSlop={15}
+                    accessibilityRole="button"
+                    accessibilityLabel="Descartar lugar marcado"
+                  >
                     <FontAwesome5 name="times" size={14} color={colors.textTertiary} />
                   </TouchableOpacity>
                 </View>
@@ -402,6 +418,10 @@ export default function SuggestCorrectionScreen() {
                 <FontAwesome5 name="map-marked-alt" size={15} color={colors.primary} />
                 <Text style={styles.mapBtnText}>{mapPick ? 'Ajustar no mapa' : 'Marcar no mapa'}</Text>
               </TouchableOpacity>
+              <Text style={styles.hint}>
+                A posição enviada (do GPS ou marcada no mapa) fica registrada junto com a sugestão, para a equipe
+                conferir.
+              </Text>
             </View>
           )}
 
@@ -416,8 +436,11 @@ export default function SuggestCorrectionScreen() {
                       key={t.key}
                       style={[styles.chip, active && styles.chipActive]}
                       onPress={() => setScheduleType(t.key)}
+                      hitSlop={{ top: 4, bottom: 4 }}
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected: active }}
                     >
-                      <Text style={[styles.chipText, active && { color: '#fff' }]}>{t.label}</Text>
+                      <Text style={[styles.chipText, active && { color: colors.onPrimary }]}>{t.label}</Text>
                     </TouchableOpacity>
                   );
                 })}
@@ -464,7 +487,7 @@ export default function SuggestCorrectionScreen() {
             activeOpacity={0.85}
           >
             {sending ? (
-              <ActivityIndicator color="#fff" />
+              <ActivityIndicator color={colors.onPrimary} />
             ) : (
               <Text style={styles.primaryBtnText}>{isAuthenticated ? 'Enviar sugestão' : 'Entrar para enviar'}</Text>
             )}
@@ -559,7 +582,7 @@ function createStyles(colors: ThemeColors) {
       borderRadius: 12,
       backgroundColor: colors.primary,
     },
-    gpsBtnText: { color: '#fff', fontWeight: '800', fontSize: 14.5, flexShrink: 1, textAlign: 'center' },
+    gpsBtnText: { color: colors.onPrimary, fontWeight: '800', fontSize: 14.5, flexShrink: 1, textAlign: 'center' },
     gpsInfo: {
       flexDirection: 'row',
       alignItems: 'flex-start',
@@ -591,12 +614,14 @@ function createStyles(colors: ThemeColors) {
     hintCenter: { fontSize: 12.5, color: colors.textTertiary, marginTop: 8, textAlign: 'center' },
     chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
     chip: {
+      minHeight: 36,
+      justifyContent: 'center',
       paddingHorizontal: 14,
       paddingVertical: 7,
       borderRadius: 18,
       backgroundColor: colors.card,
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
     },
     chipActive: { backgroundColor: colors.primary, borderColor: colors.primary },
     chipText: { fontSize: 13, fontWeight: '700', color: colors.textSecondary },
@@ -630,14 +655,14 @@ function createStyles(colors: ThemeColors) {
       alignItems: 'center',
       backgroundColor: colors.primary,
     },
-    btnDisabled: { backgroundColor: colors.disabled },
-    primaryBtnText: { color: '#fff', fontSize: 16, fontWeight: '800' },
+    btnDisabled: { opacity: 0.5 },
+    primaryBtnText: { color: colors.onPrimary, fontSize: 16, fontWeight: '800' },
     doneBox: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 28 },
     doneIcon: {
       width: 64,
       height: 64,
       borderRadius: 32,
-      backgroundColor: colors.success,
+      backgroundColor: colors.successFill,
       alignItems: 'center',
       justifyContent: 'center',
       marginBottom: 16,

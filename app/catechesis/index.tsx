@@ -13,13 +13,12 @@ import {
   TextInput,
   KeyboardAvoidingView,
   Platform,
+  Switch,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Stack, useRouter } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { FontAwesome5 } from '@expo/vector-icons';
-import * as ImagePicker from 'expo-image-picker';
-import * as DocumentPicker from 'expo-document-picker';
 import { useColors } from '../../src/context/ThemeContext';
 import { useEntitlements, usePlanLock } from '../../src/context/EntitlementsContext';
 import { isPlanRequiredError } from '../../src/utils/planErrors';
@@ -48,11 +47,20 @@ import {
   shareFeeReceipt,
   getCommunityCatechesisClasses,
   isConsentPending,
+  isConsentAwaitingGuardian,
+  canChangeImageConsent,
+  canAnswerAiDocCheck,
+  canCancelApplication,
+  cancelCatechesisApplication,
+  setCatechesisAiDocCheckConsent,
+  pickUploadAsset,
+  UploadSource,
 } from '../../src/services/catechesisService';
 import { CATECHESIS_CONSENT_TEXT } from '../../src/constants/catechesisConsent';
 import { useAuth } from '../../src/context/AuthContext';
 import { useCommunity } from '../../src/context/CommunityContext';
 import { useTrackScreen } from '../../src/services/analytics';
+import { Chip, ChoiceSheet, ErrorState, Notice, switchColors } from '../../src/components/ui';
 
 const WEEKDAYS = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
 const WEEKDAYS_SHORT = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
@@ -78,6 +86,10 @@ const coordPendingTotal = (klass: MyCatechesisClass): number =>
 const stripAccents = (value: string) =>
   value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
+/** Mensagem em português do serviço (getErrorMessage); sem ela, o texto padrão do ErrorState */
+const loadErrorMessage = (error: unknown): string | undefined =>
+  error instanceof Error && error.message ? error.message : undefined;
+
 /** Minhas turmas de catequese (catequista/auxiliar). */
 export default function CatechesisClassesScreen() {
   useTrackScreen('screen_catechesis');
@@ -101,9 +113,13 @@ export default function CatechesisClassesScreen() {
   const [family, setFamily] = useState<FamilyCatechesisItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  /** Falha de rede/servidor na última carga (null = carregou) */
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [assessView, setAssessView] = useState<{ name: string; items: CatechesisAssessment[] } | null>(null);
   const [uploadingDoc, setUploadingDoc] = useState<string | null>(null);
+  const [savingAiFor, setSavingAiFor] = useState<string | null>(null);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   // O que cada turma pede na inscrição (obrigatório / "não tenho" / outra denominação)
   const [docReqsByClass, setDocReqsByClass] = useState<Record<string, CatechesisDocRequirement[]>>({});
   // Modal para informar a denominação do batismo (Android não tem Alert.prompt)
@@ -146,23 +162,15 @@ export default function CatechesisClassesScreen() {
     }
   };
 
-  const pickAndSubmitDocument = async (enrollmentId: string, kind: string, useCamera: boolean) => {
-    const permission = useCamera
-      ? await ImagePicker.requestCameraPermissionsAsync()
-      : await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!permission.granted) {
-      Alert.alert('Permissão', 'Autorize o acesso para enviar a foto do documento.');
-      return;
-    }
-    const result = useCamera
-      ? await ImagePicker.launchCameraAsync({ quality: 0.7 })
-      : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.7 });
-    if (result.canceled || !result.assets?.length) return;
+  /** Escolhe o arquivo (tamanho e formato conferidos antes) e envia. */
+  const pickAndSubmitDocument = async (enrollmentId: string, kind: string, source: UploadSource) => {
+    const asset = await pickUploadAsset(source, 'documento');
+    if (!asset) return;
     setUploadingDoc(enrollmentId + kind);
     try {
-      await submitCatechesisDocument(enrollmentId, kind, result.assets[0]);
+      await submitCatechesisDocument(enrollmentId, kind, asset);
       Alert.alert(
-        'Documento enviado ✓',
+        'Documento enviado',
         'A coordenação vai conferir e dar baixa na pendência — você recebe o aviso por aqui. Depois de aceito, o documento fica guardado no prontuário da matrícula.',
       );
       await load(true);
@@ -173,44 +181,9 @@ export default function CatechesisClassesScreen() {
     }
   };
 
-  const pickPdfAndSubmit = async (enrollmentId: string, kind: string) => {
-    const result = await DocumentPicker.getDocumentAsync({
-      type: ['application/pdf', 'image/*'],
-      copyToCacheDirectory: true,
-    });
-    if (result.canceled || !result.assets?.length) return;
-    const asset = result.assets[0];
-    setUploadingDoc(enrollmentId + kind);
-    try {
-      await submitCatechesisDocument(enrollmentId, kind, {
-        uri: asset.uri,
-        mimeType: asset.mimeType ?? 'application/pdf',
-        fileName: asset.name ?? 'documento.pdf',
-      });
-      Alert.alert(
-        'Documento enviado ✓',
-        'A coordenação vai conferir e dar baixa na pendência — você recebe o aviso por aqui.',
-      );
-      await load(true);
-    } catch (error: any) {
-      Alert.alert('Envio', error?.message ?? 'Não foi possível enviar. Tente novamente.');
-    } finally {
-      setUploadingDoc(null);
-    }
-  };
-
-  const handleSendDocument = (enrollmentId: string, kind: string) => {
-    Alert.alert(
-      `Enviar ${kind}`,
-      'Fotografe, escolha da galeria ou anexe um PDF.\n\nO arquivo pode passar por conferência automática assistida por IA (provedor externo); a decisão é sempre da equipe da catequese. Depois de aceito, o documento fica guardado no prontuário da matrícula.',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        { text: '📷 Tirar foto', onPress: () => void pickAndSubmitDocument(enrollmentId, kind, true) },
-        { text: '🖼 Galeria', onPress: () => void pickAndSubmitDocument(enrollmentId, kind, false) },
-        { text: '📄 Arquivo/PDF', onPress: () => void pickPdfAndSubmit(enrollmentId, kind) },
-      ],
-    );
-  };
+  /** Origem do arquivo numa folha de opções (no Android o Alert mostraria só 3 botões) */
+  const [docMenu, setDocMenu] = useState<{ enrollmentId: string; kind: string } | null>(null);
+  const handleSendDocument = (enrollmentId: string, kind: string) => setDocMenu({ enrollmentId, kind });
 
   /** A conferência automática LEU dados diferentes do cadastro: oferece
    * corrigir o cadastro conforme o documento (nome e/ou nascimento). */
@@ -228,7 +201,7 @@ export default function CatechesisClassesScreen() {
     }
     Alert.alert(
       'Corrigir o cadastro?',
-      `O documento traz dados diferentes do cadastro:\n\n${parts.join('\n')}\n\nDeseja atualizar o cadastro conforme o documento? A alteração fica registrada e o documento é conferido de novo.`,
+      `O documento traz dados diferentes do cadastro:\n\n${parts.join('\n')}\n\nConfira se enviou o documento certo. Deseja atualizar o cadastro conforme o documento? A alteração fica registrada, a equipe da catequese é avisada e o documento é conferido de novo.`,
       [
         { text: 'Manter como está', style: 'cancel' },
         {
@@ -236,7 +209,7 @@ export default function CatechesisClassesScreen() {
           onPress: async () => {
             try {
               await applyCatechesisDocCorrection(doc.id);
-              Alert.alert('Cadastro corrigido ✓', 'O documento será conferido novamente em instantes.');
+              Alert.alert('Cadastro corrigido', 'A equipe da catequese foi avisada. O documento será conferido novamente em instantes.');
               await load(true);
             } catch (error: any) {
               Alert.alert('Correção', error?.message ?? 'Não foi possível corrigir.');
@@ -244,6 +217,51 @@ export default function CatechesisClassesScreen() {
           },
         },
       ],
+      { cancelable: true },
+    );
+  };
+
+  /** Autorizar ou retirar a leitura dos documentos por IA (a paróquia ligou a conferência). */
+  const handleToggleAiDocCheck = async (enrollmentId: string, consent: boolean) => {
+    setSavingAiFor(enrollmentId);
+    try {
+      await setCatechesisAiDocCheckConsent(enrollmentId, consent);
+      setFamily((prev) =>
+        prev.map((entry) => (entry.enrollmentId === enrollmentId ? { ...entry, aiDocCheckConsent: consent } : entry)),
+      );
+    } catch (error: any) {
+      Alert.alert('Conferência por IA', error?.message ?? 'Não foi possível salvar. Tente novamente.');
+    } finally {
+      setSavingAiFor(null);
+    }
+  };
+
+  /** A família desiste da inscrição ainda não aprovada (a equipe da turma é avisada). */
+  const handleCancelApplication = (item: FamilyCatechesisItem) => {
+    const who = item.member.isSelf ? 'Sua inscrição' : `A inscrição de ${item.member.fullName}`;
+    Alert.alert(
+      'Cancelar a inscrição?',
+      `${who} na turma ${item.class.name} será cancelada e a equipe da catequese será avisada. Para participar depois, é preciso fazer uma nova inscrição.`,
+      [
+        { text: 'Manter inscrição', style: 'cancel' },
+        {
+          text: 'Cancelar inscrição',
+          style: 'destructive',
+          onPress: async () => {
+            setCancellingId(item.enrollmentId);
+            try {
+              await cancelCatechesisApplication(item.enrollmentId);
+              Alert.alert('Inscrição cancelada', 'A equipe da catequese foi avisada.');
+              await load(true);
+            } catch (error: any) {
+              Alert.alert('Não foi possível cancelar', error?.message ?? 'Tente novamente.');
+            } finally {
+              setCancellingId(null);
+            }
+          },
+        },
+      ],
+      { cancelable: true },
     );
   };
 
@@ -259,7 +277,7 @@ export default function CatechesisClassesScreen() {
           onPress: async () => {
             try {
               await submitCatechesisDeclaration(enrollmentId, kind, 'NOT_HAVE');
-              Alert.alert('Declaração enviada ✓', 'A coordenação vai analisar — você recebe o aviso por aqui.');
+              Alert.alert('Declaração enviada', 'A coordenação vai analisar — você recebe o aviso por aqui.');
               await load(true);
             } catch (error: any) {
               Alert.alert('Declaração', error?.message ?? 'Não foi possível enviar.');
@@ -283,7 +301,7 @@ export default function CatechesisClassesScreen() {
       setDenomView(null);
       setDenomText('');
       Alert.alert(
-        'Declaração enviada ✓',
+        'Declaração enviada',
         'A coordenação vai analisar o batismo de outra denominação e aceitar ou recusar — você recebe o aviso por aqui.',
       );
       await load(true);
@@ -328,10 +346,13 @@ export default function CatechesisClassesScreen() {
     if (refresh) setIsRefreshing(true);
     try {
       // 403 do plano numa das rotas vira lista vazia; só bloqueia se todas
-      // as chamadas da tela forem recusadas
+      // as chamadas da tela forem recusadas. Outra falha (rede, servidor) volta
+      // null: a parte que falhou mantém o que já estava na tela e o erro
+      // aparece — sem internet não pode virar "nenhuma turma por aqui".
       let planError: unknown = null;
+      let failure: unknown = null;
       let allowedCalls = 0;
-      const planAware = <T,>(call: Promise<T>, fallback: T, swallowOther: boolean): Promise<T> =>
+      const planAware = <T,>(call: Promise<T>, fallback: T): Promise<T | null> =>
         call.then(
           (value) => {
             allowedCalls += 1;
@@ -343,37 +364,41 @@ export default function CatechesisClassesScreen() {
               return fallback;
             }
             allowedCalls += 1; // outro erro: não é o plano que barra
-            if (swallowOther) return fallback;
-            throw error;
+            failure = failure ?? error;
+            return null;
           },
         );
       const [mine, familyItems] = await Promise.all([
-        planAware(getMyCatechesisClasses(), [] as MyCatechesisClass[], false),
-        planAware(getMyFamilyCatechesis(), [] as FamilyCatechesisItem[], true),
+        planAware(getMyCatechesisClasses(), [] as MyCatechesisClass[]),
+        planAware(getMyFamilyCatechesis(), [] as FamilyCatechesisItem[]),
       ]);
       // Coordenação vê SEMPRE as turmas da comunidade (o backend já autoriza
       // aprovar/conversar por papel + escopo). Antes só carregava quando o
       // coordenador não tinha turma própria, e quem acumulava as duas funções
       // enxergava apenas a sua — ficava sem a visão do conjunto.
       const coordination = isCoordinatorRole
-        ? await planAware(getCommunityCatechesisClasses(), [] as MyCatechesisClass[], true)
+        ? await planAware(getCommunityCatechesisClasses(), [] as MyCatechesisClass[])
         : [];
       trackPlan(allowedCalls === 0 ? planError : null);
+      setLoadError(failure);
       // A ficha da coordenação é a mais completa (vagas, mensalidades, documentos),
       // então ela é a base; da turma própria vem só o papel, para o card dizer
       // "Catequista" em vez de "Coordenação" onde o usuário dá aula.
-      const coordIds = new Set(coordination.map((k) => k.classId));
-      setClasses(
-        coordination.length
-          ? [
-              ...coordination.map((k) => {
-                const own = mine.find((m) => m.classId === k.classId);
-                return own ? { ...k, role: own.role } : k;
-              }),
-              ...mine.filter((m) => !coordIds.has(m.classId)),
-            ]
-          : mine,
-      );
+      if (mine && coordination) {
+        const coordIds = new Set(coordination.map((k) => k.classId));
+        setClasses(
+          coordination.length
+            ? [
+                ...coordination.map((k) => {
+                  const own = mine.find((m) => m.classId === k.classId);
+                  return own ? { ...k, role: own.role } : k;
+                }),
+                ...mine.filter((m) => !coordIds.has(m.classId)),
+              ]
+            : mine,
+        );
+      }
+      if (!familyItems) return;
       setFamily(familyItems);
       // O que cada turma pede na inscrição — falha vira lista vazia e o card
       // cai no comportamento antigo (pendências em texto)
@@ -395,7 +420,7 @@ export default function CatechesisClassesScreen() {
       );
       setDocReqsByClass(Object.fromEntries(reqEntries));
     } catch (error) {
-      console.error('Erro ao carregar turmas de catequese:', error);
+      setLoadError(error);
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
@@ -510,17 +535,40 @@ export default function CatechesisClassesScreen() {
       >
         {isLoading ? (
           <ActivityIndicator size="large" color={colors.primary} style={{ marginTop: 40 }} />
+        ) : loadError && classes.length === 0 && family.length === 0 ? (
+          <ErrorState
+            error={loadError}
+            title="Não foi possível carregar a catequese"
+            message={loadErrorMessage(loadError)}
+            onRetry={() => void load(true)}
+            retrying={isRefreshing}
+            compact
+          />
         ) : (
           <>
+          {!!loadError && (
+            <Notice
+              tone="warning"
+              message="Não foi possível atualizar agora — o que aparece abaixo pode estar desatualizado."
+              actionLabel="Tentar de novo"
+              onAction={() => void load(true)}
+            />
+          )}
           <TouchableOpacity
             style={styles.applyBtn}
             activeOpacity={0.85}
             onPress={() => router.push('/catechesis/apply' as never)}
+            accessibilityRole="button"
           >
-            <FontAwesome5 name="user-plus" size={14} color="#fff" />
+            <FontAwesome5 name="user-plus" size={14} color={colors.onPrimary} />
             <Text style={styles.applyBtnText}>Inscrever na catequese</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={styles.noticesBtn} activeOpacity={0.8} onPress={() => void openNotices()}>
+          <TouchableOpacity
+            style={styles.noticesBtn}
+            activeOpacity={0.8}
+            onPress={() => void openNotices()}
+            accessibilityRole="button"
+          >
             <FontAwesome5 name="bell" size={13} color={colors.primary} />
             <Text style={styles.noticesBtnText}>Histórico de avisos</Text>
           </TouchableOpacity>
@@ -572,7 +620,7 @@ export default function CatechesisClassesScreen() {
                           <FontAwesome5
                             name={PEND_META[kind].icon as never}
                             size={11}
-                            color={on ? '#fff' : colors.warning}
+                            color={on ? colors.onFill : colors.warning}
                           />
                           <Text style={[styles.pendChipText, on && styles.pendChipTextOn]}>
                             {total} {PEND_META[kind].label}
@@ -618,9 +666,11 @@ export default function CatechesisClassesScreen() {
                   style={[styles.filterToggle, filtersOpen && styles.filterToggleOn]}
                   onPress={() => setFiltersOpen((v) => !v)}
                   hitSlop={8}
+                  accessibilityRole="button"
                   accessibilityLabel="Filtros e ordenação"
+                  accessibilityState={{ expanded: filtersOpen }}
                 >
-                  <FontAwesome5 name="sliders-h" size={13} color={filtersOpen ? '#fff' : colors.primary} />
+                  <FontAwesome5 name="sliders-h" size={13} color={filtersOpen ? colors.onPrimary : colors.primary} />
                 </TouchableOpacity>
               </View>
 
@@ -630,22 +680,22 @@ export default function CatechesisClassesScreen() {
                     <>
                       <Text style={styles.filterLabel}>Etapa</Text>
                       <View style={styles.chipRow}>
-                        <TouchableOpacity
-                          style={[styles.chip, !stageFilter && styles.chipOn]}
+                        <Chip
+                          label="Todas"
+                          accessibilityLabel="Etapa: todas"
+                          selected={!stageFilter}
                           onPress={() => setStageFilter(null)}
-                        >
-                          <Text style={[styles.chipText, !stageFilter && styles.chipTextOn]}>Todas</Text>
-                        </TouchableOpacity>
+                        />
                         {stages.map((name) => {
                           const on = stageFilter === name;
                           return (
-                            <TouchableOpacity
+                            <Chip
                               key={name}
-                              style={[styles.chip, on && styles.chipOn]}
+                              label={name}
+                              accessibilityLabel={`Etapa: ${name}`}
+                              selected={on}
                               onPress={() => setStageFilter(on ? null : name)}
-                            >
-                              <Text style={[styles.chipText, on && styles.chipTextOn]}>{name}</Text>
-                            </TouchableOpacity>
+                            />
                           );
                         })}
                       </View>
@@ -660,18 +710,15 @@ export default function CatechesisClassesScreen() {
                         ['etapa', 'Etapa'],
                         ['dia', 'Dia e hora'],
                       ] as Array<[SortKey, string]>
-                    ).map(([key, label]) => {
-                      const on = sortBy === key;
-                      return (
-                        <TouchableOpacity
-                          key={key}
-                          style={[styles.chip, on && styles.chipOn]}
-                          onPress={() => setSortBy(key)}
-                        >
-                          <Text style={[styles.chipText, on && styles.chipTextOn]}>{label}</Text>
-                        </TouchableOpacity>
-                      );
-                    })}
+                    ).map(([key, label]) => (
+                      <Chip
+                        key={key}
+                        label={label}
+                        accessibilityLabel={`Ordenar por ${label.toLowerCase()}`}
+                        selected={sortBy === key}
+                        onPress={() => setSortBy(key)}
+                      />
+                    ))}
                   </View>
                 </>
               )}
@@ -683,7 +730,12 @@ export default function CatechesisClassesScreen() {
                     {pendFilter ? ` · ${PEND_META[pendFilter].label}` : ''}
                     {stageFilter ? ` · ${stageFilter}` : ''}
                   </Text>
-                  <TouchableOpacity onPress={limparFiltros} hitSlop={8}>
+                  <TouchableOpacity
+                    onPress={limparFiltros}
+                    hitSlop={12}
+                    accessibilityRole="button"
+                    accessibilityLabel="Limpar filtros"
+                  >
                     <Text style={styles.filterClear}>Limpar</Text>
                   </TouchableOpacity>
                 </View>
@@ -691,7 +743,7 @@ export default function CatechesisClassesScreen() {
             </View>
           )}
 
-          {classesShown.length === 0 && familyShown.length === 0 && (
+          {!loadError && classesShown.length === 0 && familyShown.length === 0 && (
             <View style={styles.empty}>
               <FontAwesome5 name="book-open" size={28} color={colors.textTertiary} />
               <Text style={styles.emptyText}>
@@ -737,11 +789,55 @@ export default function CatechesisClassesScreen() {
                   </Text>
                   <Text style={styles.cardMeta} numberOfLines={1}>
                     {item.class.community.name}
-                    {item.class.weekday !== null && item.class.weekday !== undefined
-                      ? ` · ${WEEKDAYS[item.class.weekday]}`
-                      : ''}
-                    {item.class.time ? ` às ${item.class.time}` : ''}
                   </Text>
+                  {/* Dia e horário numa linha própria: com fonte grande não são cortados */}
+                  {(item.class.weekday !== null && item.class.weekday !== undefined) || item.class.time ? (
+                    <Text style={styles.cardMeta}>
+                      {item.class.weekday !== null && item.class.weekday !== undefined
+                        ? `${WEEKDAYS[item.class.weekday]}${item.class.time ? ` às ${item.class.time}` : ''}`
+                        : `Às ${item.class.time}`}
+                    </Text>
+                  ) : null}
+                  {isConsentAwaitingGuardian(item) && (
+                    <View style={styles.consentInfo}>
+                      <FontAwesome5 name="file-signature" size={13} color={colors.textSecondary} />
+                      <Text style={styles.consentInfoText}>{CATECHESIS_CONSENT_TEXT.awaitingGuardian}</Text>
+                    </View>
+                  )}
+                  {canChangeImageConsent(item) && (
+                    <TouchableOpacity
+                      style={styles.imageConsentRow}
+                      onPress={() =>
+                        router.push(`/catechesis/consent?enrollmentId=${item.enrollmentId}` as never)
+                      }
+                      accessibilityRole="button"
+                      accessibilityLabel={`${CATECHESIS_CONSENT_TEXT.imageStatus(item.imageConsent)}. Mudar a resposta`}
+                    >
+                      <FontAwesome5 name="camera" size={12} color={colors.textSecondary} />
+                      <Text style={styles.imageConsentText}>
+                        {CATECHESIS_CONSENT_TEXT.imageStatus(item.imageConsent)}
+                      </Text>
+                      <Text style={styles.imageConsentLink}>Mudar</Text>
+                    </TouchableOpacity>
+                  )}
+                  {canAnswerAiDocCheck(item) && (
+                    <View style={styles.aiConsentRow}>
+                      <FontAwesome5 name="robot" size={12} color={colors.textSecondary} />
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.aiConsentTitle}>{CATECHESIS_CONSENT_TEXT.aiDocSwitchLabel}</Text>
+                        <Text style={styles.imageConsentText}>
+                          {CATECHESIS_CONSENT_TEXT.aiDocSwitchStatus(item.aiDocCheckConsent === true)}
+                        </Text>
+                      </View>
+                      <Switch
+                        value={item.aiDocCheckConsent === true}
+                        onValueChange={(value) => void handleToggleAiDocCheck(item.enrollmentId, value)}
+                        disabled={savingAiFor === item.enrollmentId}
+                        {...switchColors(colors)}
+                        accessibilityLabel={CATECHESIS_CONSENT_TEXT.aiDocSwitchLabel}
+                      />
+                    </View>
+                  )}
                   {isConsentPending(item) && (
                     <TouchableOpacity
                       style={styles.consentBanner}
@@ -761,6 +857,7 @@ export default function CatechesisClassesScreen() {
                   )}
                   <View style={styles.cardStats}>
                     <TouchableOpacity
+                      style={styles.cardStatBtn}
                       onPress={() =>
                         void openAttendanceDetail(
                           item.enrollmentId,
@@ -768,14 +865,17 @@ export default function CatechesisClassesScreen() {
                         )
                       }
                       hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityHint="Mostra a presença em cada encontro"
                     >
+                      <FontAwesome5 name="check-circle" size={12} color={colors.textSecondary} />
                       <Text style={styles.cardStat}>
-                        ✅ Presença: {item.attendanceRate === null ? '—' : `${item.attendanceRate}%`}
-                        {item.sessions > 0 ? ' ›' : ''}
+                        Presença: {item.attendanceRate === null ? '—' : `${item.attendanceRate}%`}
                       </Text>
                     </TouchableOpacity>
                     {item.nextSession ? (
                       <TouchableOpacity
+                        style={styles.cardStatBtn}
                         disabled={!(item.upcomingSessions ?? []).length}
                         onPress={() =>
                           setAgendaView({
@@ -784,26 +884,28 @@ export default function CatechesisClassesScreen() {
                           })
                         }
                         hitSlop={8}
+                        accessibilityRole="button"
+                        accessibilityHint="Mostra a agenda dos próximos encontros"
                       >
+                        <FontAwesome5 name="calendar-alt" size={12} color={colors.textSecondary} />
                         <Text style={styles.cardStat}>
-                          📅 Próximo: {new Date(item.nextSession.date).getUTCDate().toString().padStart(2, '0')}/
+                          Próximo encontro: {new Date(item.nextSession.date).getUTCDate().toString().padStart(2, '0')}/
                           {(new Date(item.nextSession.date).getUTCMonth() + 1).toString().padStart(2, '0')}
-                          {(item.upcomingSessions ?? []).length > 1 ? ' ›' : ''}
                         </Text>
                       </TouchableOpacity>
                     ) : null}
                   </View>
                   {item.status === 'WAITLISTED' && (
-                    <Text style={styles.pendingLine} numberOfLines={3}>
-                      ⏳ A turma estava cheia — o pedido está na fila de espera. A coordenação pode
-                      abrir uma vaga; você recebe o aviso por aqui.
+                    <Text style={styles.pendingLine}>
+                      O pedido está na fila de espera. A coordenação pode abrir uma vaga; você recebe o
+                      aviso por aqui. Os documentos da turma serão pedidos quando a vaga for confirmada.
                     </Text>
                   )}
                   {item.status === 'REJECTED' && (
                     <>
                       {item.rejectionReason ? (
                         <Text style={styles.pendingLine} numberOfLines={3}>
-                          ℹ️ Motivo: {item.rejectionReason}
+                          Motivo: {item.rejectionReason}
                         </Text>
                       ) : null}
                       <TouchableOpacity
@@ -815,8 +917,9 @@ export default function CatechesisClassesScreen() {
                               : `/catechesis/apply?memberId=${item.member.id}`) as never,
                           )
                         }
+                        accessibilityRole="button"
                       >
-                        <Text style={styles.docBtnText}>🔄 Inscrever novamente</Text>
+                        <Text style={styles.docBtnText}>Inscrever novamente</Text>
                       </TouchableOpacity>
                     </>
                   )}
@@ -841,7 +944,7 @@ export default function CatechesisClassesScreen() {
                             if (latest?.status === 'SUBMITTED') {
                               return (
                                 <Text key={kind} style={styles.pendingLine} numberOfLines={2}>
-                                  📎 {kind}: em conferência pela coordenação
+                                  {kind}: em conferência pela coordenação
                                 </Text>
                               );
                             }
@@ -849,16 +952,17 @@ export default function CatechesisClassesScreen() {
                               <View key={kind}>
                                 {latest?.status === 'REJECTED' && (
                                   <Text style={styles.pendingLine} numberOfLines={2}>
-                                    ⚠️ {kind} recusado{latest.reviewNotes ? `: ${latest.reviewNotes}` : ''} — envie novamente
+                                    {kind} recusado{latest.reviewNotes ? `: ${latest.reviewNotes}` : ''} — envie novamente
                                   </Text>
                                 )}
                                 <TouchableOpacity
                                   style={styles.docBtn}
                                   disabled={busy}
                                   onPress={() => handleSendDocument(item.enrollmentId, kind)}
+                                  accessibilityRole="button"
                                 >
                                   <Text style={styles.docBtnText}>
-                                    {busy ? 'Enviando...' : `📎 Enviar ${kind}`}
+                                    {busy ? 'Enviando...' : `Enviar ${kind}`}
                                   </Text>
                                 </TouchableOpacity>
                               </View>
@@ -878,7 +982,7 @@ export default function CatechesisClassesScreen() {
                           if (submitted.declaration) {
                             return (
                               <Text key={req.kind} style={styles.pendingLine} numberOfLines={2}>
-                                📎 {req.kind}: declaração enviada — aguardando a coordenação
+                                {req.kind}: declaração enviada — aguardando a coordenação
                               </Text>
                             );
                           }
@@ -888,32 +992,38 @@ export default function CatechesisClassesScreen() {
                           if (submitted.autoCheckStatus === 'MATCH') {
                             return (
                               <Text key={req.kind} style={styles.okLine} numberOfLines={2}>
-                                ✓ {req.kind}: documento confere — aguardando a coordenação
+                                {req.kind}: documento confere — aguardando a coordenação
                               </Text>
                             );
                           }
                           if (submitted.autoCheckStatus === 'MISMATCH') {
-                            const canFix = !!(submitted.extractedName || submitted.extractedBirthDate);
+                            // Só com dado lido do documento; a conta do próprio menor não corrige
+                            // o cadastro (o servidor recusa — cabe ao responsável ou à equipe)
+                            const canFix =
+                              !!(submitted.extractedName || submitted.extractedBirthDate) && item.canAnswerConsent !== false;
                             return (
                               <View key={req.kind}>
                                 <Text style={styles.pendingLine} numberOfLines={4}>
-                                  ⚠️ {req.kind}: {submitted.autoCheckNotes ?? 'dados diferentes do cadastro'}
+                                  {req.kind}: {submitted.autoCheckNotes ?? 'dados diferentes do cadastro'}
                                 </Text>
                                 <View style={styles.docBtnRow}>
                                   {canFix && (
                                     <TouchableOpacity
                                       style={styles.docBtn}
                                       onPress={() => handleApplyCorrection(submitted, memberName || item.member.fullName)}
+                                      accessibilityRole="button"
                                     >
-                                      <Text style={styles.docBtnText}>✎ Corrigir cadastro pelo documento</Text>
+                                      <Text style={styles.docBtnText}>Corrigir cadastro pelo documento</Text>
                                     </TouchableOpacity>
                                   )}
                                   <TouchableOpacity
                                     style={styles.docBtn}
                                     disabled={busy}
                                     onPress={() => handleSendDocument(item.enrollmentId, req.kind)}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`Reenviar outro arquivo de ${req.kind}`}
                                   >
-                                    <Text style={styles.docBtnText}>📎 Reenviar outro</Text>
+                                    <Text style={styles.docBtnText}>Reenviar outro</Text>
                                   </TouchableOpacity>
                                 </View>
                               </View>
@@ -923,21 +1033,23 @@ export default function CatechesisClassesScreen() {
                             return (
                               <View key={req.kind}>
                                 <Text style={styles.pendingLine} numberOfLines={3}>
-                                  ⚠️ {req.kind}: não foi possível ler o documento — se a foto ficou ruim, reenvie
+                                  {req.kind}: não foi possível ler o documento — se a foto ficou ruim, reenvie
                                 </Text>
                                 <TouchableOpacity
                                   style={styles.docBtn}
                                   disabled={busy}
                                   onPress={() => handleSendDocument(item.enrollmentId, req.kind)}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`Reenviar ${req.kind}`}
                                 >
-                                  <Text style={styles.docBtnText}>📎 Reenviar</Text>
+                                  <Text style={styles.docBtnText}>Reenviar</Text>
                                 </TouchableOpacity>
                               </View>
                             );
                           }
                           return (
                             <Text key={req.kind} style={styles.pendingLine} numberOfLines={2}>
-                              📎 {req.kind}:{' '}
+                              {req.kind}:{' '}
                               {submitted.autoCheckStatus === 'SKIPPED'
                                 ? 'em conferência pela coordenação'
                                 : 'enviado — lendo o documento…'}
@@ -947,7 +1059,7 @@ export default function CatechesisClassesScreen() {
                         if (verified) {
                           return (
                             <Text key={req.kind} style={styles.okLine} numberOfLines={2}>
-                              ✓ {req.kind}:{' '}
+                              {req.kind}:{' '}
                               {verified.declaration === 'NOT_HAVE'
                                 ? 'dispensado (declarou que não tem)'
                                 : verified.declaration === 'OTHER_DENOMINATION'
@@ -960,11 +1072,11 @@ export default function CatechesisClassesScreen() {
                           <View key={req.kind}>
                             {rejected ? (
                               <Text style={styles.pendingLine} numberOfLines={2}>
-                                ⚠️ {req.kind} recusado{rejected.reviewNotes ? `: ${rejected.reviewNotes}` : ''} — envie novamente
+                                {req.kind} recusado{rejected.reviewNotes ? `: ${rejected.reviewNotes}` : ''} — envie novamente
                               </Text>
                             ) : (
                               <Text style={styles.pendingLine} numberOfLines={1}>
-                                📄 {req.kind}
+                                {req.kind}
                                 {req.required ? ' · obrigatório' : ''}
                               </Text>
                             )}
@@ -973,14 +1085,18 @@ export default function CatechesisClassesScreen() {
                                 style={styles.docBtn}
                                 disabled={busy}
                                 onPress={() => handleSendDocument(item.enrollmentId, req.kind)}
+                                accessibilityRole="button"
+                                accessibilityLabel={`Enviar ${req.kind}`}
                               >
-                                <Text style={styles.docBtnText}>{busy ? 'Enviando...' : '📎 Enviar'}</Text>
+                                <Text style={styles.docBtnText}>{busy ? 'Enviando...' : 'Enviar'}</Text>
                               </TouchableOpacity>
                               {req.allowNotHave && (
                                 <TouchableOpacity
                                   style={styles.docBtn}
                                   disabled={busy}
                                   onPress={() => handleDeclareNotHave(item.enrollmentId, req.kind)}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`Não tenho ${req.kind}`}
                                 >
                                   <Text style={styles.docBtnText}>Não tenho</Text>
                                 </TouchableOpacity>
@@ -993,6 +1109,7 @@ export default function CatechesisClassesScreen() {
                                     setDenomText('');
                                     setDenomView({ enrollmentId: item.enrollmentId, kind: req.kind });
                                   }}
+                                  accessibilityRole="button"
                                 >
                                   <Text style={styles.docBtnText}>Outra denominação</Text>
                                 </TouchableOpacity>
@@ -1008,7 +1125,7 @@ export default function CatechesisClassesScreen() {
                     .filter((fee) => fee.status === 'PENDING')
                     .map((fee) => (
                       <Text key={fee.id} style={styles.pendingLine} numberOfLines={2}>
-                        💰 {fee.description}: R$ {fee.amount.toFixed(2).replace('.', ',')} — pendente
+                        {fee.description}: R$ {fee.amount.toFixed(2).replace('.', ',')} — pendente
                         (procure a coordenação)
                       </Text>
                     ))}
@@ -1018,9 +1135,12 @@ export default function CatechesisClassesScreen() {
                         <TouchableOpacity
                           style={styles.actionChip}
                           onPress={() => router.push(`/catechesis/chat/${item.enrollmentId}` as never)}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Conversa com a equipe${item.unreadMessages ? `, ${item.unreadMessages} não lida(s)` : ''}`}
                         >
+                          <FontAwesome5 name="comments" size={12} color={colors.primary} />
                           <Text style={styles.actionChipText}>
-                            💬 Conversa{item.unreadMessages ? ` (${item.unreadMessages})` : ''}
+                            Conversa{item.unreadMessages ? ` (${item.unreadMessages})` : ''}
                           </Text>
                         </TouchableOpacity>
                       )}
@@ -1028,8 +1148,10 @@ export default function CatechesisClassesScreen() {
                         <TouchableOpacity
                           style={styles.actionChip}
                           onPress={() => void openFamilyAssessments(item.enrollmentId, item.member.isSelf ? 'Você' : item.member.fullName)}
+                          accessibilityRole="button"
                         >
-                          <Text style={styles.actionChipText}>📝 Pareceres ({item.assessmentsCount ?? 0})</Text>
+                          <FontAwesome5 name="clipboard" size={12} color={colors.primary} />
+                          <Text style={styles.actionChipText}>Pareceres ({item.assessmentsCount ?? 0})</Text>
                         </TouchableOpacity>
                       )}
                       {item.status === 'COMPLETED' && (
@@ -1037,9 +1159,11 @@ export default function CatechesisClassesScreen() {
                           style={styles.actionChip}
                           disabled={downloadingId === item.enrollmentId}
                           onPress={() => void handleShareDocument(item.enrollmentId, 'certificate', item.member.fullName)}
+                          accessibilityRole="button"
                         >
+                          <FontAwesome5 name="graduation-cap" size={12} color={colors.primary} />
                           <Text style={styles.actionChipText}>
-                            {downloadingId === item.enrollmentId ? 'Gerando…' : '🎓 Certificado'}
+                            {downloadingId === item.enrollmentId ? 'Gerando…' : 'Certificado'}
                           </Text>
                         </TouchableOpacity>
                       )}
@@ -1048,9 +1172,11 @@ export default function CatechesisClassesScreen() {
                           style={styles.actionChip}
                           disabled={downloadingId === item.enrollmentId}
                           onPress={() => void handleShareDocument(item.enrollmentId, 'declaration', item.member.fullName)}
+                          accessibilityRole="button"
                         >
+                          <FontAwesome5 name="file-alt" size={12} color={colors.primary} />
                           <Text style={styles.actionChipText}>
-                            {downloadingId === item.enrollmentId ? 'Gerando…' : '📄 Declaração'}
+                            {downloadingId === item.enrollmentId ? 'Gerando…' : 'Declaração'}
                           </Text>
                         </TouchableOpacity>
                       )}
@@ -1071,13 +1197,31 @@ export default function CatechesisClassesScreen() {
                                 setDownloadingId(null);
                               }
                             }}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Recibo: ${fee.description}`}
                           >
+                            <FontAwesome5 name="receipt" size={12} color={colors.primary} />
                             <Text style={styles.actionChipText}>
-                              {downloadingId === fee.paymentId ? 'Gerando…' : `🧾 ${fee.description}`}
+                              {downloadingId === fee.paymentId ? 'Gerando…' : fee.description}
                             </Text>
                           </TouchableOpacity>
                         ))}
                     </View>
+                  )}
+                  {canCancelApplication(item) && (
+                    <TouchableOpacity
+                      style={styles.cancelApplyBtn}
+                      disabled={cancellingId === item.enrollmentId}
+                      onPress={() => handleCancelApplication(item)}
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        item.member.isSelf ? 'Cancelar a minha inscrição' : `Cancelar a inscrição de ${item.member.fullName}`
+                      }
+                    >
+                      <Text style={styles.cancelApplyText}>
+                        {cancellingId === item.enrollmentId ? 'Cancelando…' : 'Cancelar inscrição'}
+                      </Text>
+                    </TouchableOpacity>
                   )}
                 </View>
               ))}
@@ -1097,7 +1241,7 @@ export default function CatechesisClassesScreen() {
             <View style={styles.empty}>
               <FontAwesome5 name="filter" size={24} color={colors.textTertiary} />
               <Text style={styles.emptyText}>Nenhuma turma com esse filtro.</Text>
-              <TouchableOpacity style={styles.docBtn} onPress={limparFiltros}>
+              <TouchableOpacity style={styles.docBtn} onPress={limparFiltros} accessibilityRole="button">
                 <Text style={styles.docBtnText}>Limpar filtros</Text>
               </TouchableOpacity>
             </View>
@@ -1112,6 +1256,7 @@ export default function CatechesisClassesScreen() {
                   style={[styles.card, pendTotal > 0 && styles.cardPend]}
                   activeOpacity={0.85}
                   onPress={() => router.push(`/catechesis/${klass.classId}` as never)}
+                  accessibilityRole="button"
                 >
                   <View style={styles.cardTop}>
                     <Text style={styles.cardTitle} numberOfLines={1}>
@@ -1135,20 +1280,20 @@ export default function CatechesisClassesScreen() {
                   </Text>
                   <View style={styles.cardStats}>
                     <Text style={styles.cardStat}>
-                      👥 {klass.activeEnrollments} catequizando{klass.activeEnrollments === 1 ? '' : 's'}
+                      {klass.activeEnrollments} catequizando{klass.activeEnrollments === 1 ? '' : 's'}
                     </Text>
                     <Text style={styles.cardStat}>
-                      📅 {klass.sessionsCount} encontro{klass.sessionsCount === 1 ? '' : 's'}
+                      {klass.sessionsCount} encontro{klass.sessionsCount === 1 ? '' : 's'}
                     </Text>
                     {isCoord && klass.capacity != null && (
                       <Text style={[styles.cardStat, klass.isFull && styles.cardStatFull]}>
                         {klass.isFull
-                          ? '🔒 turma cheia'
-                          : `🎟️ ${klass.openSpots} vaga${klass.openSpots === 1 ? '' : 's'} de ${klass.capacity}`}
+                          ? 'Turma cheia'
+                          : `${klass.openSpots} vaga${klass.openSpots === 1 ? '' : 's'} de ${klass.capacity}`}
                       </Text>
                     )}
                     {isCoord && (klass.completedCount ?? 0) > 0 && (
-                      <Text style={styles.cardStat}>🎓 {klass.completedCount} concluído(s)</Text>
+                      <Text style={styles.cardStat}>{klass.completedCount} concluído(s)</Text>
                     )}
                   </View>
                   {/* Coordenação: cada pendência vira etiqueta própria, para saber o que fazer
@@ -1165,7 +1310,7 @@ export default function CatechesisClassesScreen() {
                       ))}
                     </View>
                   ) : (
-                    pendTotal > 0 && <Text style={styles.pendLine}>⚠️ {classPendingParts(klass).join(' · ')} ›</Text>
+                    pendTotal > 0 && <Text style={styles.pendLine}>{classPendingParts(klass).join(' · ')}</Text>
                   )}
                 </TouchableOpacity>
               );
@@ -1182,6 +1327,35 @@ export default function CatechesisClassesScreen() {
         )}
       </ScrollView>
 
+      {/* Envio de documento: origem do arquivo */}
+      <ChoiceSheet
+        visible={docMenu !== null}
+        onClose={() => setDocMenu(null)}
+        title={docMenu ? `Enviar ${docMenu.kind}` : 'Enviar documento'}
+        message={(() => {
+          // Aviso da IA só onde ela pode rodar: servidor antigo (não informa) ou paróquia ligada + autorização
+          const target = docMenu ? family.find((entry) => entry.enrollmentId === docMenu.enrollmentId) : undefined;
+          const aiLine =
+            target?.aiDocCheckAvailable === undefined
+              ? ` ${CATECHESIS_CONSENT_TEXT.aiDocNote}`
+              : target.aiDocCheckAvailable && target.aiDocCheckConsent
+                ? ` ${CATECHESIS_CONSENT_TEXT.aiDocSwitchStatus(true)}`
+                : '';
+          return `Fotografe, escolha da galeria ou anexe um PDF (até 8 MB).${aiLine} Depois de aceito, o documento fica guardado no prontuário da matrícula.`;
+        })()}
+        options={(() => {
+          const target = docMenu;
+          const pick = (source: UploadSource) => () => {
+            if (target) void pickAndSubmitDocument(target.enrollmentId, target.kind, source);
+          };
+          return [
+            { label: 'Tirar foto', icon: 'camera', onPress: pick('camera') },
+            { label: 'Escolher da galeria', icon: 'images', onPress: pick('gallery') },
+            { label: 'Arquivo PDF', icon: 'file-pdf', onPress: pick('file') },
+          ];
+        })()}
+      />
+
       {/* Histórico de avisos */}
       <Modal
         visible={!!noticeView}
@@ -1191,7 +1365,7 @@ export default function CatechesisClassesScreen() {
       >
         <Pressable style={styles.assessOverlay} onPress={() => setNoticeView(null)}>
           <Pressable style={styles.assessSheet} onPress={() => {}}>
-            <Text style={styles.assessTitle}>🔔 Avisos da catequese</Text>
+            <Text style={styles.assessTitle} accessibilityRole="header">Avisos da catequese</Text>
             <ScrollView style={{ maxHeight: 420 }} showsVerticalScrollIndicator={false}>
               {(noticeView ?? []).map((notice) => (
                 <View key={notice.id} style={styles.assessCard}>
@@ -1225,7 +1399,7 @@ export default function CatechesisClassesScreen() {
       >
         <Pressable style={styles.assessOverlay} onPress={() => setAgendaView(null)}>
           <Pressable style={styles.assessSheet} onPress={() => {}}>
-            <Text style={styles.assessTitle}>📅 Agenda · {agendaView?.name ?? ''}</Text>
+            <Text style={styles.assessTitle} accessibilityRole="header">Agenda · {agendaView?.name ?? ''}</Text>
             <ScrollView style={{ maxHeight: 420 }} showsVerticalScrollIndicator={false}>
               {(agendaView?.items ?? []).map((session, index) => (
                 <View key={index} style={styles.attendanceRow}>
@@ -1259,7 +1433,7 @@ export default function CatechesisClassesScreen() {
       >
         <Pressable style={styles.assessOverlay} onPress={() => setAttendanceView(null)}>
           <Pressable style={styles.assessSheet} onPress={() => {}}>
-            <Text style={styles.assessTitle}>🗓 Frequência · {attendanceView?.name ?? ''}</Text>
+            <Text style={styles.assessTitle} accessibilityRole="header">Frequência · {attendanceView?.name ?? ''}</Text>
             <ScrollView style={{ maxHeight: 420 }} showsVerticalScrollIndicator={false}>
               {(attendanceView?.items ?? []).map((item, index) => (
                 <View key={index} style={styles.attendanceRow}>
@@ -1278,7 +1452,7 @@ export default function CatechesisClassesScreen() {
                       { color: item.present ? (item.late ? colors.warning : colors.success) : colors.error },
                     ]}
                   >
-                    {item.present ? (item.late ? '🕒 Atrasado' : '✓ Presente') : '✗ Ausente'}
+                    {item.present ? (item.late ? 'Atrasado' : 'Presente') : 'Ausente'}
                   </Text>
                 </View>
               ))}
@@ -1300,7 +1474,7 @@ export default function CatechesisClassesScreen() {
         <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         <Pressable style={styles.assessOverlay} onPress={() => setDenomView(null)}>
           <Pressable style={styles.assessSheet} onPress={() => {}}>
-            <Text style={styles.assessTitle}>Batismo em outra denominação</Text>
+            <Text style={styles.assessTitle} accessibilityRole="header">Batismo em outra denominação</Text>
             <Text style={styles.assessNotes}>
               Informe em qual igreja cristã o batismo foi realizado. A coordenação da catequese vai
               analisar e aceitar ou recusar — você recebe o aviso por aqui.
@@ -1338,7 +1512,7 @@ export default function CatechesisClassesScreen() {
       >
         <Pressable style={styles.assessOverlay} onPress={() => setAssessView(null)}>
           <Pressable style={styles.assessSheet} onPress={() => {}}>
-            <Text style={styles.assessTitle}>Pareceres · {assessView?.name ?? ''}</Text>
+            <Text style={styles.assessTitle} accessibilityRole="header">Pareceres · {assessView?.name ?? ''}</Text>
             <ScrollView style={{ maxHeight: 380 }} showsVerticalScrollIndicator={false}>
               {(assessView?.items ?? []).map((assessment) => (
                 <View key={assessment.id} style={styles.assessCard}>
@@ -1419,6 +1593,15 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginTop: 8,
     },
     consentBannerText: { flex: 1, fontSize: 13, fontWeight: '700', color: colors.warning },
+    consentInfo: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8 },
+    consentInfoText: { flex: 1, fontSize: 12.5, color: colors.textSecondary },
+    imageConsentRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 44 },
+    imageConsentText: { flex: 1, fontSize: 12.5, color: colors.textSecondary },
+    imageConsentLink: { fontSize: 13, fontWeight: '700', color: colors.primary },
+    aiConsentRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 44, marginTop: 4 },
+    aiConsentTitle: { fontSize: 12.5, fontWeight: '700', color: colors.text },
+    cancelApplyBtn: { alignSelf: 'flex-start', justifyContent: 'center', minHeight: 44, marginTop: 6 },
+    cancelApplyText: { fontSize: 13, fontWeight: '700', color: colors.error },
     okLine: { fontSize: 12.5, color: colors.success, marginTop: 6, fontWeight: '600' },
     docBtnRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
     denomInput: {
@@ -1443,14 +1626,16 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 12,
       paddingVertical: 13,
     },
-    applyBtnText: { color: '#fff', fontSize: 14.5, fontWeight: '800' },
+    applyBtnText: { color: colors.onPrimary, fontSize: 14.5, fontWeight: '800' },
     docBtn: {
       alignSelf: 'flex-start',
+      justifyContent: 'center',
       borderWidth: 1.25,
       borderColor: colors.primary,
       borderRadius: 8,
       paddingHorizontal: 10,
       paddingVertical: 5,
+      minHeight: 36,
       marginTop: 6,
     },
     docBtnText: { color: colors.primary, fontSize: 12.5, fontWeight: '700' },
@@ -1482,6 +1667,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     actionChip: {
       flexDirection: 'row',
       alignItems: 'center',
+      gap: 6,
+      minHeight: 36,
       borderRadius: 999,
       paddingHorizontal: 12,
       paddingVertical: 7,
@@ -1519,7 +1706,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       alignItems: 'center',
       marginTop: 10,
     },
-    assessCloseText: { color: '#fff', fontSize: 14.5, fontWeight: '800' },
+    assessCloseText: { color: colors.onPrimary, fontSize: 14.5, fontWeight: '800' },
     noticesBtn: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -1588,10 +1775,11 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 999,
       paddingHorizontal: 10,
       paddingVertical: 6,
+      minHeight: 36,
     },
-    pendChipOn: { backgroundColor: colors.warning, borderColor: colors.warning },
+    pendChipOn: { backgroundColor: colors.warningFill, borderColor: colors.warningFill },
     pendChipText: { fontSize: 12, fontWeight: '700', color: colors.warning },
-    pendChipTextOn: { color: '#fff' },
+    pendChipTextOn: { color: colors.onFill },
     filterBox: {
       backgroundColor: colors.card,
       borderRadius: 14,
@@ -1611,8 +1799,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     searchInput: { flex: 1, fontSize: 14.5, color: colors.text, paddingVertical: 6 },
     filterToggle: {
-      width: 30,
-      height: 30,
+      width: 36,
+      height: 36,
       borderRadius: 8,
       alignItems: 'center',
       justifyContent: 'center',
@@ -1627,18 +1815,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       textTransform: 'uppercase',
       color: colors.textTertiary,
     },
-    chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
-    chip: {
-      borderWidth: 1,
-      borderColor: colors.border,
-      borderRadius: 999,
-      paddingHorizontal: 11,
-      paddingVertical: 6,
-      backgroundColor: colors.surface,
-    },
-    chipOn: { backgroundColor: colors.primary, borderColor: colors.primary },
-    chipText: { fontSize: 12.5, fontWeight: '600', color: colors.textSecondary },
-    chipTextOn: { color: '#fff', fontWeight: '700' },
+    chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
     filterActive: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -1686,17 +1863,18 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     cardStage: { fontSize: 13, fontWeight: '600', color: colors.textSecondary },
     cardMeta: { fontSize: 12.5, color: colors.textSecondary },
-    cardStats: { flexDirection: 'row', gap: 14, marginTop: 6 },
+    cardStats: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 14, rowGap: 4, marginTop: 6 },
     cardStat: { fontSize: 12.5, color: colors.textSecondary },
+    cardStatBtn: { flexDirection: 'row', alignItems: 'center', gap: 5, minHeight: 32 },
     pendBadge: {
       minWidth: 22,
       height: 22,
       borderRadius: 11,
-      backgroundColor: colors.error,
+      backgroundColor: colors.errorFill,
       alignItems: 'center',
       justifyContent: 'center',
       paddingHorizontal: 6,
     },
-    pendBadgeText: { color: '#fff', fontWeight: '800', fontSize: 12 },
+    pendBadgeText: { color: colors.onFill, fontWeight: '800', fontSize: 12 },
     pendLine: { marginTop: 8, fontSize: 12.5, fontWeight: '700', color: colors.warning },
   });

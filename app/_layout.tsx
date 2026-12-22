@@ -1,14 +1,16 @@
 import { Stack, useRouter, useSegments, type ErrorBoundaryProps } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
-import { View, ActivityIndicator, StatusBar, AppState, Text, TouchableOpacity, useColorScheme } from 'react-native';
+import { View, ActivityIndicator, StatusBar, AppState, Alert, Text, TouchableOpacity, useColorScheme } from 'react-native';
 import { useFonts } from 'expo-font';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
 import { ThemeProvider, useTheme } from '../src/context/ThemeContext';
 import { NotificationProvider } from '../src/context/NotificationContext';
 import { CommunityProvider, useCommunity } from '../src/context/CommunityContext';
 import { EntitlementsProvider } from '../src/context/EntitlementsContext';
-import { flushWriteQueue } from '../src/utils/offlineQueue';
+import { flushWriteQueue, type FlushResult } from '../src/utils/offlineQueue';
+import { clearCache } from '../src/utils/offlineCache';
 import { applyGlobalFont } from '../src/utils/globalFont';
+import { Colors } from '../src/constants/Colors';
 import { consumePostLoginRoute } from '../src/utils/postLoginRoute';
 // Plano da comunidade: aviso amigável no 403 PLAN_REQUIRED (interceptor)
 import '../src/services/planService';
@@ -35,18 +37,41 @@ const NOT_READY_SEGMENTS = new Set(['(auth)', 'select-community', 'change-passwo
 const NEW_SESSION_AFTER_MS = 30 * 60_000;
 
 /**
+ * Resposta de escala feita sem internet que não valeu (o servidor recusou ou
+ * ficou tempo demais na fila): a pessoa achava que tinha respondido, então
+ * avisa e tira as escalas salvas, que mostravam a resposta como feita.
+ */
+const warnRejectedWrites = (result: FlushResult, userId: string | undefined) => {
+  const { rejected } = result;
+  if (rejected.length === 0) return;
+  // Mesma chave do cache de "Minhas escalas" (getUserUpcomingRosters, pastoralService)
+  if (userId) clearCache(`upcoming-rosters:${userId}`).catch(() => undefined);
+  const reasonOf = (item: FlushResult['rejected'][number]) =>
+    item.reason === 'expired'
+      ? 'ficou tempo demais sem internet'
+      : item.message?.replace(/[.\s]+$/, '') || 'não foi aceita';
+  const message =
+    rejected.length === 1
+      ? `Uma resposta feita sem internet não valeu: ${rejected[0].description} (${reasonOf(rejected[0])}).\n\nAbra Escalas e responda de novo.`
+      : `Algumas respostas feitas sem internet não valeram:\n\n${rejected
+          .map((item) => `• ${item.description} (${reasonOf(item)})`)
+          .join('\n')}\n\nAbra Escalas e responda de novo.`;
+  Alert.alert('Resposta não enviada', message);
+};
+
+/**
  * Tela de erro do app inteiro (eng-qualidade-03): uma exceção de render vira
  * esta tela com "Tentar de novo" em vez de app fechado/tela branca. Fica fora
- * dos providers (tema/sessão podem ser a origem do erro): cores próprias.
+ * dos providers (tema/sessão podem ser a origem do erro): usa a paleta estática.
  *
  * TODO(Sentry): quando entrar @sentry/react-native (exige build nativa), enviar
  * `error` aqui (Sentry.captureException) e mostrar o id do evento ao usuário.
  */
 export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
-  const dark = useColorScheme() === 'dark';
-  const bg = dark ? '#090B0E' : '#F5F7FA';
-  const fg = dark ? '#F7F9FB' : '#151A20';
-  const muted = dark ? '#AEB6C1' : '#52606D';
+  const pal = Colors[useColorScheme() === 'dark' ? 'dark' : 'light'];
+  const bg = pal.background;
+  const fg = pal.text;
+  const muted = pal.textSecondary;
   return (
     <View style={{ flex: 1, backgroundColor: bg, alignItems: 'center', justifyContent: 'center', padding: 28 }}>
       <Text style={{ fontSize: 20, fontWeight: '800', color: fg, textAlign: 'center', marginBottom: 10 }}>
@@ -61,9 +86,9 @@ export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
       <TouchableOpacity
         onPress={() => void retry()}
         accessibilityRole="button"
-        style={{ backgroundColor: dark ? '#0A84FF' : '#075AA9', borderRadius: 12, paddingVertical: 14, paddingHorizontal: 28 }}
+        style={{ backgroundColor: pal.primary, borderRadius: 12, paddingVertical: 14, paddingHorizontal: 28 }}
       >
-        <Text style={{ color: '#FFFFFF', fontSize: 16, fontWeight: '800' }}>Tentar de novo</Text>
+        <Text style={{ color: pal.onPrimary, fontSize: 16, fontWeight: '800' }}>Tentar de novo</Text>
       </TouchableOpacity>
     </View>
   );
@@ -106,14 +131,19 @@ function RootLayoutNav() {
 
   // Fila de escritas offline (4.7): tenta sincronizar ao abrir o app e
   // sempre que ele volta ao primeiro plano (momento típico de reconexão).
+  // Respostas recusadas pelo servidor viram aviso (antes sumiam em silêncio).
+  const userIdRef = useRef<string | undefined>(undefined);
+  userIdRef.current = user?.id;
   useEffect(() => {
     if (!isAuthenticated) return;
 
-    flushWriteQueue().catch(() => undefined);
+    const flush = () =>
+      flushWriteQueue()
+        .then((result) => warnRejectedWrites(result, userIdRef.current))
+        .catch(() => undefined);
+    flush();
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active') {
-        flushWriteQueue().catch(() => undefined);
-      }
+      if (state === 'active') flush();
     });
     return () => subscription.remove();
   }, [isAuthenticated]);

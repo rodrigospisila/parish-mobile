@@ -12,6 +12,23 @@ export interface AppConfig {
   latestVersion?: string | null;
   iosUrl?: string | null;
   androidUrl?: string | null;
+  /** Contato de suporte definido no servidor (null sem a env SUPPORT_EMAIL / SUPPORT_WHATSAPP) */
+  supportEmail?: string | null;
+  supportWhatsapp?: string | null;
+}
+
+/** E-mail de suporte aceito do servidor; qualquer outra coisa → null (vale a reserva do app). */
+export function safeSupportEmail(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const email = value.trim();
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
+}
+
+/** WhatsApp de suporte: só os dígitos (10 a 13, com ou sem o 55); senão null. */
+export function safeSupportWhatsapp(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const digits = value.replace(/\D/g, '');
+  return digits.length >= 10 && digits.length <= 13 ? digits : null;
 }
 
 export type AppVersionStatus =

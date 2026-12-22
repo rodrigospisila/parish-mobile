@@ -62,6 +62,11 @@ export function NotificationProvider({ children }: NotificationProviderProps) {
   const [permissionChecked, setPermissionChecked] = useState(false);
   const isPermissionGranted = permissionStatus === 'granted';
   const [scheduledCount, setScheduledCount] = useState(0);
+  // Preferências salvas já lidas (antes disso `settings` é o padrão, não a escolha da pessoa)
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  /** "Notificações" ligada no app (para o ouvinte de token, que fecha sobre o primeiro render) */
+  const enabledRef = useRef(settings.enabled);
+  enabledRef.current = settings.enabled;
 
   const notificationListener = useRef<Notifications.EventSubscription | null>(null);
   const pushTokenListener = useRef<Notifications.EventSubscription | null>(null);
@@ -78,6 +83,7 @@ export function NotificationProvider({ children }: NotificationProviderProps) {
       // Carregar configurações salvas
       const savedSettings = await loadNotificationSettings();
       setSettings(savedSettings);
+      setSettingsLoaded(true);
 
       // Só CONSULTA a permissão: o pedido ao sistema fica para depois do
       // login, com a explicação do app (NotificationPrimer) — no primeiro
@@ -143,7 +149,7 @@ export function NotificationProvider({ children }: NotificationProviderProps) {
 
   // Envia o token de push atual do dispositivo para o backend (best-effort)
   const registerPushTokenWithBackend = async () => {
-    if (!userIdRef.current) {
+    if (!userIdRef.current || !enabledRef.current) {
       return;
     }
 
@@ -153,12 +159,17 @@ export function NotificationProvider({ children }: NotificationProviderProps) {
     }
   };
 
-  // Registra o push token assim que ha permissao concedida e usuario logado
+  // Registra o push token com permissão concedida, usuário logado e
+  // "Notificações" ligada no app. Desligada: tira o token do servidor — senão
+  // os avisos da paróquia continuavam chegando (só os lembretes locais paravam)
   useEffect(() => {
-    if (isPermissionGranted && user?.id) {
-      registerPushTokenWithBackend();
+    if (!settingsLoaded || !user?.id) return;
+    if (!settings.enabled) {
+      void authService.registerPushToken(null);
+    } else if (isPermissionGranted) {
+      void registerPushTokenWithBackend();
     }
-  }, [isPermissionGranted, user?.id]);
+  }, [isPermissionGranted, user?.id, settings.enabled, settingsLoaded]);
 
   /**
    * Refaz os lembretes locais dos favoritos.

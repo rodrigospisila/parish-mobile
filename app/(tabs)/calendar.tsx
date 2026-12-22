@@ -12,10 +12,12 @@ import {
   ScrollView,
   SectionList,
   RefreshControl,
+  Platform,
+  Linking,
 } from 'react-native';
 // SafeAreaView do react-native NÃO aplica a barra de status no Android — o
 // da safe-area-context sim (o topo colidia com relógio/notificações)
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Calendar, DateData, LocaleConfig, Timeline } from 'react-native-calendars';
 import * as ExpoCalendar from 'expo-calendar';
 import { Ionicons } from '@expo/vector-icons';
@@ -23,12 +25,24 @@ import { useFocusEffect } from '@react-navigation/native';
 import { usePlanLock } from '../../src/context/EntitlementsContext';
 import { isPlanRequiredError } from '../../src/utils/planErrors';
 import { horaDe } from '../../src/utils/aoVivo';
+import { cachedFetch } from '../../src/utils/offlineCache';
 import { parseISO, format, differenceInCalendarDays, addDays, isToday, isTomorrow, startOfDay } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { useAuth } from '../../src/context/AuthContext';
 import { useCommunity } from '../../src/context/CommunityContext';
 import { useColors, useTheme } from '../../src/context/ThemeContext';
 import { useNotifications } from '../../src/context/NotificationContext';
+import { useEventTypeColor } from '../../src/hooks/useThemedStyles';
+import { textOn } from '../../src/constants/Colors';
+import {
+  ErrorState,
+  IconButton,
+  Notice,
+  HIT_SLOP,
+  MIN_TOUCH,
+  describeCachedData,
+  hitSlopFor,
+} from '../../src/components/ui';
 import {
   getCommunityEvents,
   Event,
@@ -38,11 +52,16 @@ import {
   getFavoriteEvents,
   getFixedOccurrences,
   getEventTypeLabel,
-  getEventTypeColor,
   getEventWithRosters,
   ServiceRoster,
 } from '../../src/services/eventService';
 import { formatToBrazilianDate } from '../../src/utils/dateUtils';
+import {
+  countLabel,
+  eventTypePluralLabels,
+  massScheduleTypeLabels,
+  massScheduleTypePluralLabels,
+} from '../../src/types';
 
 // Configuração do Locale para Português
 LocaleConfig.locales['br'] = {
@@ -106,25 +125,33 @@ type AgendaItem = {
 
 const DAY_KEY = (date: Date) => format(date, 'yyyy-MM-dd');
 
-// Cores/rótulos da agenda fixa (Missa/Celebração da Palavra/Confissão/Adoração/Terço)
-const FIXED_COLORS: Record<string, string> = {
-  MASS: '#7E57C2',
-  WORD_CELEBRATION: '#8D6E63',
-  CONFESSION: '#F9A825',
-  ADORATION: '#26A69A',
-  ROSARY: '#78909C',
+// Altura visível da alternância Agenda/Semana/Mês e dos chips; o hitSlop completa 44 pt
+const TOGGLE_HEIGHT = 36;
+const CHIP_HEIGHT = 34;
+
+// Cor da agenda fixa: a do tipo de evento do tema com o matiz mais próximo
+// (Missa = Missa; Celebração da Palavra marrom; Confissão âmbar; Adoração
+// verde-azulado; Terço cinza) — legível nos dois temas
+const FIXED_COLOR_TYPE: Record<string, EventType> = {
+  MASS: 'MASS',
+  WORD_CELEBRATION: 'VISITATION',
+  CONFESSION: 'COMMUNITY_EVENT',
+  ADORATION: 'RETREAT',
+  ROSARY: 'OTHER',
 };
-const FIXED_LABELS: Record<string, string> = {
-  MASS: 'Missa',
-  WORD_CELEBRATION: 'Celebração da Palavra',
-  CONFESSION: 'Confissão',
-  ADORATION: 'Adoração',
-  ROSARY: 'Terço',
-};
-const eventColor = (event: Event) =>
-  event.isFixed ? FIXED_COLORS[event.fixedType ?? ''] ?? '#78909C' : getEventTypeColor(event.type);
+/** Horário fixo suspenso ("não haverá") ou evento cancelado pela secretaria */
+const isOff = (event: Event) => event.cancelled === true || event.status === 'CANCELLED';
 const eventLabel = (event: Event) =>
-  event.isFixed ? FIXED_LABELS[event.fixedType ?? ''] ?? 'Agenda fixa' : getEventTypeLabel(event.type);
+  event.isFixed
+    ? (event.fixedType && massScheduleTypeLabels[event.fixedType]) || 'Agenda fixa'
+    : getEventTypeLabel(event.type);
+// "3 Missas", "3 Confissões", "3 Reuniões de Pastoral" (plural explícito, nunca com "s")
+const eventCountLabel = (event: Event, count: number) =>
+  event.isFixed
+    ? event.fixedType
+      ? countLabel(count, massScheduleTypeLabels[event.fixedType], massScheduleTypePluralLabels[event.fixedType])
+      : `${count} na agenda fixa`
+    : countLabel(count, getEventTypeLabel(event.type), eventTypePluralLabels[event.type] ?? getEventTypeLabel(event.type));
 // Chave de agrupamento: eventos fixos agrupam por tipo litúrgico próprio
 const groupKeyOf = (event: Event) => (event.isFixed ? `fix-${event.fixedType}` : event.type);
 
@@ -176,25 +203,33 @@ function buildDayRows(items: AgendaItem[], dayKey: string): AgendaRow[] {
   return rows;
 }
 
-// Importamos getEventTypeLabel e getEventTypeColor do eventService
-
 export default function CalendarScreen() {
   const { user } = useAuth();
   const colors = useColors();
   const { isDark } = useTheme();
+  const insets = useSafeAreaInsets();
+  const typeColor = useEventTypeColor();
+  const eventColor = useCallback(
+    (event: Event) => typeColor(event.isFixed ? FIXED_COLOR_TYPE[event.fixedType ?? ''] ?? 'OTHER' : event.type),
+    [typeColor],
+  );
   const { rescheduleEventNotifications } = useNotifications();
   const [events, setEvents] = useState<Event[]>([]);
   const [fixedEvents, setFixedEvents] = useState<Event[]>([]);
+  // Agenda fixa vinda do cache (a consulta falhou): quando foi salva e o erro
+  const [fixedCache, setFixedCache] = useState<{ cachedAt: number; error: unknown } | null>(null);
+  // Agenda fixa falhou e não havia nada salvo
+  const [fixedError, setFixedError] = useState<unknown>(null);
   const [showFixed, setShowFixed] = useState(true);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [selectedDate, setSelectedDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [selectedDate, setSelectedDate] = useState<string>(() => DAY_KEY(new Date()));
   const [viewMode, setViewMode] = useState<'agenda' | 'week' | 'calendar'>('agenda');
   // Modo Mês: ao rolar a lista de eventos, o calendário encolhe para a faixa
   // da semana do dia selecionado (a lista ganha a tela); "Mês" expande de novo
   const [monthCollapsed, setMonthCollapsed] = useState(false);
   // Mês exibido no grid (permite botão "Hoje" e swipe entre meses)
-  const [visibleMonth, setVisibleMonth] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [visibleMonth, setVisibleMonth] = useState<string>(() => DAY_KEY(new Date()));
   // Grupos de eventos repetidos expandidos na agenda
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   const [addingToCalendar, setAddingToCalendar] = useState(false);
@@ -206,7 +241,8 @@ export default function CalendarScreen() {
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [serviceRosters, setServiceRosters] = useState<ServiceRoster[]>([]);
   const [isLoadingRosters, setIsLoadingRosters] = useState(false);
-  const [rostersError, setRostersError] = useState(false);
+  // Escalas do evento não carregaram (rede/servidor): erro com "Tentar de novo"
+  const [rostersError, setRostersError] = useState<unknown>(null);
 
   const { activeCommunityId } = useCommunity();
   const communityId = activeCommunityId ?? user?.communityId;
@@ -238,19 +274,39 @@ export default function CalendarScreen() {
       }
 
       try {
-        // Janela ampla para a agenda fixa: −31 a +180 dias (cobre agenda + navegação)
+        // Janela da agenda fixa: −31 a +180 dias (cobre agenda + navegação)
         const from = new Date();
         from.setDate(from.getDate() - 31);
         const to = new Date();
         to.setDate(to.getDate() + 180);
+        // Eventos: janela mais larga (−90 a +400 dias, a mesma do servidor para o
+        // fiel) — festa marcada com antecedência e evento longo já começado
+        // continuam no calendário
+        const eventsFrom = new Date();
+        eventsFrom.setDate(eventsFrom.getDate() - 90);
+        const eventsTo = new Date();
+        eventsTo.setDate(eventsTo.getDate() + 400);
 
         // Cada consulta por conta própria: eventos fora do plano (ou com
-        // erro) não escondem a missa e a confissão da agenda fixa
+        // erro) não escondem a missa e a confissão da agenda fixa. A agenda
+        // fixa fica salva no aparelho: sem sinal (dentro da igreja, zona
+        // rural) o fiel ainda vê os horários, com o aviso de que são de antes
         const [eventsResult, fixedResult] = await Promise.allSettled([
-          getCommunityEvents(communityId, { onlyMyPastorals }),
-          getFixedOccurrences(communityId, from, to),
+          getCommunityEvents(communityId, { onlyMyPastorals, from: eventsFrom, to: eventsTo }),
+          cachedFetch(`calendar-fixed:${communityId}`, () => getFixedOccurrences(communityId, from, to)),
         ]);
-        if (fixedResult.status === 'fulfilled') setFixedEvents(fixedResult.value);
+        if (fixedResult.status === 'fulfilled') {
+          const { data, fromCache, cachedAt, error } = fixedResult.value;
+          // "Acontecendo agora" salvo era da hora em que foi salvo
+          setFixedEvents(fromCache ? data.map((event) => ({ ...event, happeningNow: false })) : data);
+          setFixedCache(fromCache && cachedAt ? { cachedAt, error } : null);
+          setFixedError(null);
+        } else {
+          // Sem nada salvo desta comunidade: não deixa na tela a de outra
+          setFixedEvents([]);
+          setFixedCache(null);
+          setFixedError(fixedResult.reason ?? new Error('Falha ao carregar a agenda fixa'));
+        }
         if (eventsResult.status === 'fulfilled') {
           setEvents(eventsResult.value);
           setEventsError(false);
@@ -407,7 +463,7 @@ export default function CalendarScreen() {
     marked[selectedDate].selectedColor = colors.highlight;
 
     return marked;
-  }, [filteredEvents, selectedDate, colors]);
+  }, [filteredEvents, selectedDate, colors, eventColor]);
 
   // Dias da semana exibida (visão Semana) — 7 dias a partir do domingo
   const weekDays = useMemo(() => {
@@ -445,16 +501,17 @@ export default function CalendarScreen() {
           item.meta.end.getTime() > item.meta.start.getTime()
             ? item.meta.end
             : new Date(item.meta.start.getTime() + 60 * 60 * 1000);
+        const off = isOff(item.event) ? (item.event.isFixed ? ' (não haverá)' : ' (cancelado)') : '';
         return {
           id: item.event.id,
           start: format(item.meta.start, 'yyyy-MM-dd HH:mm:ss'),
           end: format(endDate, 'yyyy-MM-dd HH:mm:ss'),
-          title: item.event.title,
+          title: `${item.event.title}${off}`,
           summary: item.event.location || '',
           color: eventColor(item.event),
         };
       });
-  }, [eventsForSelectedDate]);
+  }, [eventsForSelectedDate, eventColor]);
 
   // Eventos "dia todo" / multi-dia da data selecionada (banner acima da timeline)
   const allDayForSelected = useMemo(
@@ -468,7 +525,7 @@ export default function CalendarScreen() {
 
   // Volta para hoje (mês/semana/agenda)
   const goToToday = () => {
-    const todayKey = new Date().toISOString().split('T')[0];
+    const todayKey = DAY_KEY(new Date());
     setSelectedDate(todayKey);
     setVisibleMonth(todayKey);
   };
@@ -486,20 +543,27 @@ export default function CalendarScreen() {
     });
   };
 
-  // Adiciona um evento à agenda nativa do celular (expo-calendar)
+  // Adiciona um evento à agenda do celular pela tela de "novo evento" do
+  // próprio sistema, já preenchida: a pessoa escolhe o calendário e confirma.
+  // No iOS 17+ e no Android isso não pede acesso ao calendário inteiro; só o
+  // iOS anterior ao 17 ainda exige a permissão para abrir essa tela.
   const handleAddToDeviceCalendar = async (event: Event) => {
     setAddingToCalendar(true);
     try {
-      const { status } = await ExpoCalendar.requestCalendarPermissionsAsync();
-      if (status !== 'granted') {
-        Alert.alert('Permissão necessária', 'Autorize o acesso ao calendário para adicionar o evento.');
-        return;
-      }
-      const calendars = await ExpoCalendar.getCalendarsAsync(ExpoCalendar.EntityTypes.EVENT);
-      const writable = calendars.find((c) => c.allowsModifications) ?? calendars[0];
-      if (!writable) {
-        Alert.alert('Sem calendário', 'Nenhum calendário disponível no aparelho.');
-        return;
+      if (Platform.OS === 'ios' && parseInt(String(Platform.Version), 10) < 17) {
+        const { status } = await ExpoCalendar.requestCalendarPermissionsAsync();
+        if (status !== 'granted') {
+          Alert.alert(
+            'Permissão necessária',
+            'Para salvar o evento, permita o acesso ao calendário nos Ajustes do iPhone.',
+            [
+              { text: 'Agora não', style: 'cancel' },
+              { text: 'Abrir Ajustes', onPress: () => void Linking.openSettings() },
+            ],
+            { cancelable: true },
+          );
+          return;
+        }
       }
       const meta = getEventDateMeta(event);
       const endDate =
@@ -507,16 +571,18 @@ export default function CalendarScreen() {
           ? meta.end
           : new Date(meta.start.getTime() + 60 * 60 * 1000);
 
-      await ExpoCalendar.createEventAsync(writable.id, {
+      const result = await ExpoCalendar.createEventInCalendarAsync({
         title: event.title,
         startDate: meta.start,
         endDate,
         location: event.location || undefined,
         notes: event.description || undefined,
         allDay: meta.isAllDay,
-        timeZone: undefined,
       });
-      Alert.alert('Adicionado! 📅', `"${event.title}" foi salvo na agenda do seu celular.`);
+      // Só o iOS diz se salvou; no Android a tela do sistema avisa por conta própria
+      if (result.action === ExpoCalendar.CalendarDialogResultActions.saved) {
+        Alert.alert('Adicionado', `"${event.title}" foi salvo na agenda do seu celular.`);
+      }
     } catch (error) {
       console.error('Erro ao adicionar à agenda:', error);
       Alert.alert('Erro', 'Não foi possível adicionar o evento à agenda do celular.');
@@ -525,10 +591,23 @@ export default function CalendarScreen() {
     }
   };
 
+  const loadRosters = async (event: Event) => {
+    setRostersError(null);
+    setIsLoadingRosters(true);
+    try {
+      const eventWithRosters = await getEventWithRosters(event);
+      setServiceRosters(eventWithRosters.serviceRosters);
+    } catch (error) {
+      setRostersError(error);
+    } finally {
+      setIsLoadingRosters(false);
+    }
+  };
+
   const openEventDetails = async (event: Event) => {
     setSelectedEvent(event);
     setServiceRosters([]);
-    setRostersError(false);
+    setRostersError(null);
     setIsModalVisible(true);
 
     // Ocorrência da agenda fixa é virtual: não tem escalas nem detalhes remotos
@@ -537,23 +616,14 @@ export default function CalendarScreen() {
       return;
     }
 
-    setIsLoadingRosters(true);
-    try {
-      const eventWithRosters = await getEventWithRosters(event);
-      setServiceRosters(eventWithRosters.serviceRosters);
-    } catch (error) {
-      console.error('Erro ao carregar escalas:', error);
-      setRostersError(true);
-    } finally {
-      setIsLoadingRosters(false);
-    }
+    await loadRosters(event);
   };
 
   const closeEventDetails = () => {
     setIsModalVisible(false);
     setSelectedEvent(null);
     setServiceRosters([]);
-    setRostersError(false);
+    setRostersError(null);
   };
 
   const handleToggleFavorite = async (event: Event) => {
@@ -586,9 +656,46 @@ export default function CalendarScreen() {
     const continuation = segment === 'continuation';
     const timeMain = continuation ? '' : meta.isAllDay ? 'Dia' : format(meta.start, 'HH:mm');
     const timeSub = continuation ? '' : meta.isAllDay ? 'todo' : '';
+    const off = isOff(event);
+    const favoriteLabel = isFavorite ? `Tirar ${event.title} dos favoritos` : `Favoritar ${event.title}`;
+    // O que o leitor de tela fala da linha (ex.: "Missa, 19:00, Matriz")
+    const spokenTime = continuation
+      ? `em andamento até ${format(meta.end, "EEEE, d 'de' MMMM", { locale: ptBR })}`
+      : meta.isAllDay
+        ? 'dia todo'
+        : format(meta.start, 'HH:mm');
+    const spokenStatus = off
+      ? event.isFixed
+        ? `não haverá${event.cancelReason ? `: ${event.cancelReason}` : ''}`
+        : 'cancelado'
+      : event.isFixed
+        ? 'agenda fixa'
+        : event.location || 'local a definir';
+    const rowLabel = [
+      event.title,
+      spokenTime,
+      !continuation && meta.isMultiDay ? `${meta.dayCount} dias` : '',
+      spokenStatus,
+      event.isFixed && event.happeningNow && !event.cancelled ? 'acontecendo agora' : '',
+      isFavorite ? 'favorito' : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
 
     return (
-      <TouchableOpacity style={styles.eventItem} onPress={() => openEventDetails(event)} activeOpacity={0.7}>
+      <TouchableOpacity
+        style={styles.eventItem}
+        onPress={() => openEventDetails(event)}
+        activeOpacity={0.7}
+        accessibilityRole="button"
+        accessibilityLabel={rowLabel}
+        accessibilityHint="Abre os detalhes"
+        // A estrela fica dentro da linha: o leitor de tela a oferece como ação
+        accessibilityActions={event.isFixed ? undefined : [{ name: 'favorite', label: favoriteLabel }]}
+        onAccessibilityAction={(action) => {
+          if (action.nativeEvent.actionName === 'favorite') handleToggleFavorite(event);
+        }}
+      >
         <View style={[styles.eventTypeIndicator, { backgroundColor: color }]} />
         <View style={styles.eventTimeCol}>
           {continuation ? (
@@ -603,7 +710,7 @@ export default function CalendarScreen() {
         <View style={styles.eventDetails}>
           <View style={styles.eventTitleRow}>
             {event.isFixed && <Ionicons name="repeat" size={13} color={color} style={{ marginRight: 4 }} />}
-            <Text style={[styles.eventTitle, event.cancelled && styles.eventTitleOff]}>{event.title}</Text>
+            <Text style={[styles.eventTitle, off && styles.eventTitleOff]}>{event.title}</Text>
           </View>
           {meta.isMultiDay && (
             <View style={styles.rangeChip}>
@@ -615,9 +722,11 @@ export default function CalendarScreen() {
               </Text>
             </View>
           )}
-          {event.cancelled ? (
+          {off ? (
             <Text style={[styles.eventLocation, styles.eventOffText]} numberOfLines={2}>
-              Não haverá{event.cancelReason ? ` — ${event.cancelReason}` : ''}
+              {event.isFixed
+                ? `Não haverá${event.cancelReason ? ` — ${event.cancelReason}` : ''}`
+                : 'Cancelado'}
             </Text>
           ) : (
             <Text style={styles.eventLocation}>
@@ -634,21 +743,15 @@ export default function CalendarScreen() {
           ) : null}
         </View>
         {!event.isFixed && (
-          <Pressable
+          <IconButton
+            icon="star"
+            solid={isFavorite}
+            selected={isFavorite}
+            label={favoriteLabel}
+            onPress={() => handleToggleFavorite(event)}
+            color={isFavorite ? colors.highlight : colors.textTertiary}
             style={styles.favoriteButton}
-            onPress={(pressEvent) => {
-              pressEvent.stopPropagation();
-              handleToggleFavorite(event);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={isFavorite ? 'Remover favorito' : 'Adicionar favorito'}
-          >
-            <Ionicons
-              name={isFavorite ? 'star' : 'star-outline'}
-              size={18}
-              color={isFavorite ? colors.highlight : colors.textTertiary}
-            />
-          </Pressable>
+          />
         )}
         <Ionicons name="chevron-forward" size={18} color={colors.textTertiary} />
       </TouchableOpacity>
@@ -660,12 +763,20 @@ export default function CalendarScreen() {
     const sample = row.items[0].event;
     const color = eventColor(sample);
     const expanded = expandedGroups.has(row.groupKey);
-    const times = row.items.map((it) => format(it.meta.start, 'HH:mm')).join(' · ');
-    const label = eventLabel(sample);
+    const times = row.items.map((it) => format(it.meta.start, 'HH:mm'));
+    const title = eventCountLabel(sample, row.items.length);
 
     return (
       <View>
-        <TouchableOpacity style={styles.groupRow} onPress={() => toggleGroup(row.groupKey)} activeOpacity={0.7}>
+        <TouchableOpacity
+          style={styles.groupRow}
+          onPress={() => toggleGroup(row.groupKey)}
+          activeOpacity={0.7}
+          accessibilityRole="button"
+          accessibilityLabel={`${title}: ${times.join(', ')}`}
+          accessibilityState={{ expanded }}
+          accessibilityHint={expanded ? 'Recolhe os horários' : 'Mostra cada horário'}
+        >
           <View style={[styles.eventTypeIndicator, { backgroundColor: color }]} />
           <View style={styles.groupBadge}>
             <Text style={[styles.groupBadgeText, { color }]}>{row.items.length}</Text>
@@ -673,9 +784,9 @@ export default function CalendarScreen() {
           <View style={styles.eventDetails}>
             <View style={styles.eventTitleRow}>
               {sample.isFixed && <Ionicons name="repeat" size={13} color={color} style={{ marginRight: 4 }} />}
-              <Text style={styles.eventTitle}>{row.items.length} {label}s</Text>
+              <Text style={styles.eventTitle}>{title}</Text>
             </View>
-            <Text style={styles.eventLocation} numberOfLines={1}>{times}</Text>
+            <Text style={styles.eventLocation} numberOfLines={1}>{times.join(' · ')}</Text>
           </View>
           <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={18} color={colors.textTertiary} />
         </TouchableOpacity>
@@ -699,18 +810,18 @@ export default function CalendarScreen() {
     const relative = isToday(date) ? 'HOJE' : isTomorrow(date) ? 'AMANHÃ' : '';
     const weekday = format(date, 'EEE', { locale: ptBR }).replace('.', '');
     const dayLabel = format(date, "d 'de' MMMM", { locale: ptBR });
+    const countText = `${section.count} ${section.count === 1 ? 'evento' : 'eventos'}`;
+    const spoken = `${relative ? `${relative === 'HOJE' ? 'Hoje' : 'Amanhã'}, ` : ''}${format(date, 'EEEE', { locale: ptBR })}, ${dayLabel}, ${countText}`;
 
     return (
-      <View style={styles.sectionHeader}>
+      <View style={styles.sectionHeader} accessible accessibilityRole="header" accessibilityLabel={spoken}>
         <View style={styles.sectionHeaderLeft}>
           {relative ? <Text style={styles.sectionHeaderRelative}>{relative}</Text> : null}
           <Text style={styles.sectionHeaderText}>
             {weekday.charAt(0).toUpperCase() + weekday.slice(1)}, {dayLabel}
           </Text>
         </View>
-        <Text style={styles.sectionHeaderCount}>
-          {section.count} {section.count === 1 ? 'evento' : 'eventos'}
-        </Text>
+        <Text style={styles.sectionHeaderCount}>{countText}</Text>
       </View>
     );
   };
@@ -790,12 +901,12 @@ export default function CalendarScreen() {
       calendarBackground: colors.surface,
       textSectionTitleColor: colors.textSecondary,
       selectedDayBackgroundColor: colors.highlight,
-      selectedDayTextColor: colors.textInverse,
+      selectedDayTextColor: colors.onPrimary,
       todayTextColor: colors.highlight,
       dayTextColor: colors.text,
       textDisabledColor: colors.disabled,
       dotColor: colors.highlight,
-      selectedDotColor: colors.textInverse,
+      selectedDotColor: colors.onPrimary,
       arrowColor: colors.primary,
       monthTextColor: colors.text,
       textDayFontWeight: '300' as const,
@@ -829,22 +940,53 @@ export default function CalendarScreen() {
     );
   }
 
+  const retryLoad = () => {
+    if (!isRefreshing) void loadEvents(true);
+  };
+
+  // Nada veio (sem rede e nada salvo deste aparelho): erro com "Tentar de novo"
+  // no lugar da lista — nunca "Nenhum evento" para uma falha
+  const nothingLoaded =
+    !!fixedError && fixedEvents.length === 0 && (eventsLocked || (eventsError && events.length === 0));
+  // Parte não carregou: a faixa diz o quê, sem prometer o que não veio
+  const loadNotice: { tone: 'warning' | 'error'; message: string } | null = nothingLoaded
+    ? null
+    : fixedCache
+      ? {
+          tone: 'warning',
+          message: `${describeCachedData(fixedCache.cachedAt, fixedCache.error)}${
+            eventsError ? ' Os eventos não puderam ser carregados.' : ''
+          }`,
+        }
+      : fixedError
+        ? {
+            tone: 'error',
+            message: eventsError
+              ? 'Não foi possível atualizar o calendário.'
+              : 'Não foi possível carregar os horários fixos (Missas, Confissões e outros).',
+          }
+        : eventsError
+          ? { tone: 'error', message: 'Não foi possível carregar os eventos.' }
+          : null;
+
   /** Faixa com os 7 dias da semana do dia selecionado (modo Semana e modo Mês recolhido). */
   const renderWeekStrip = () => (
     <View style={styles.weekStrip}>
-      <Pressable accessibilityRole="button" accessibilityLabel="Semana anterior" style={styles.weekNav} onPress={() => shiftWeek(-7)}>
-        <Ionicons name="chevron-back" size={18} color={colors.textSecondary} />
-      </Pressable>
+      <IconButton icon="chevron-left" label="Semana anterior" iconSize={16} color={colors.textSecondary} onPress={() => shiftWeek(-7)} />
       {weekDays.map((day) => {
         const dayKey = DAY_KEY(day);
         const isSel = dayKey === selectedDate;
         const today = DAY_KEY(new Date()) === dayKey;
         const hasEvents = !!markedDates[dayKey]?.periods?.length;
+        const spoken = `${format(day, "EEEE, d 'de' MMMM", { locale: ptBR })}${today ? ', hoje' : ''}${hasEvents ? ', tem eventos' : ''}`;
         return (
           <Pressable
             key={dayKey}
             style={[styles.weekDay, isSel && styles.weekDaySelected]}
             onPress={() => setSelectedDate(dayKey)}
+            accessibilityRole="button"
+            accessibilityLabel={spoken}
+            accessibilityState={{ selected: isSel }}
           >
             <Text style={[styles.weekDayName, isSel && styles.weekDayTextSel]}>
               {format(day, 'EEEEEE', { locale: ptBR })}
@@ -852,13 +994,11 @@ export default function CalendarScreen() {
             <Text style={[styles.weekDayNum, isSel && styles.weekDayTextSel, today && !isSel && styles.weekDayToday]}>
               {format(day, 'd')}
             </Text>
-            {hasEvents && <View style={[styles.weekDot, isSel && { backgroundColor: colors.textInverse }]} />}
+            {hasEvents && <View style={[styles.weekDot, isSel && { backgroundColor: colors.onPrimary }]} />}
           </Pressable>
         );
       })}
-      <Pressable accessibilityRole="button" accessibilityLabel="Próxima semana" style={styles.weekNav} onPress={() => shiftWeek(7)}>
-        <Ionicons name="chevron-forward" size={18} color={colors.textSecondary} />
-      </Pressable>
+      <IconButton icon="chevron-right" label="Próxima semana" iconSize={16} color={colors.textSecondary} onPress={() => shiftWeek(7)} />
     </View>
   );
 
@@ -867,7 +1007,7 @@ export default function CalendarScreen() {
       <View style={styles.container}>
         <View style={styles.toolbar}>
           <View style={styles.toolbarTopRow}>
-            <View style={styles.viewToggle}>
+            <View style={styles.viewToggle} accessibilityRole="tablist">
               {([
                 { mode: 'agenda', icon: 'list', label: 'Agenda' },
                 { mode: 'week', icon: 'time-outline', label: 'Semana' },
@@ -883,11 +1023,15 @@ export default function CalendarScreen() {
                       if (option.mode === 'calendar') setMonthCollapsed(false);
                       setViewMode(option.mode);
                     }}
+                    hitSlop={hitSlopFor(MIN_TOUCH, TOGGLE_HEIGHT)}
+                    accessibilityRole="tab"
+                    accessibilityLabel={option.label}
+                    accessibilityState={{ selected: active }}
                   >
                     <Ionicons
                       name={option.icon}
                       size={15}
-                      color={active ? colors.textInverse : colors.textSecondary}
+                      color={active ? colors.onPrimary : colors.textSecondary}
                     />
                     <Text style={[styles.viewToggleText, active && styles.viewToggleTextActive]}>
                       {option.label}
@@ -919,13 +1063,16 @@ export default function CalendarScreen() {
               value={searchQuery}
               onChangeText={setSearchQuery}
               placeholder="Buscar por nome ou local"
-              placeholderTextColor={colors.textTertiary}
+              placeholderTextColor={colors.placeholder}
               returnKeyType="search"
+              accessibilityLabel="Buscar evento por nome ou local"
             />
             {searchQuery.length > 0 && (
               <Pressable
                 style={styles.clearButton}
                 onPress={() => setSearchQuery('')}
+                hitSlop={HIT_SLOP}
+                accessibilityRole="button"
                 accessibilityLabel="Limpar busca"
               >
                 <Ionicons name="close-circle" size={18} color={colors.textTertiary} />
@@ -942,17 +1089,15 @@ export default function CalendarScreen() {
             <Pressable
               onPress={() => setOnlyMyPastorals((prev) => !prev)}
               style={[styles.typeChip, onlyMyPastorals && styles.typeChipActive]}
+              hitSlop={hitSlopFor(MIN_TOUCH, CHIP_HEIGHT)}
               accessibilityRole="button"
-              accessibilityLabel={
-                onlyMyPastorals
-                  ? 'Mostrar todos os eventos da comunidade'
-                  : 'Mostrar apenas eventos das minhas pastorais'
-              }
+              accessibilityLabel="Só eventos das minhas pastorais"
+              accessibilityState={{ selected: onlyMyPastorals }}
             >
               <Ionicons
                 name="people"
                 size={12}
-                color={onlyMyPastorals ? colors.highlight : colors.textSecondary}
+                color={onlyMyPastorals ? colors.onPrimary : colors.textSecondary}
                 style={styles.typeChipIcon}
               />
               <Text style={[styles.typeChipText, onlyMyPastorals && styles.typeChipTextActive]}>
@@ -965,11 +1110,15 @@ export default function CalendarScreen() {
             <Pressable
               onPress={() => setShowFixed((prev) => !prev)}
               style={[styles.typeChip, showFixed && styles.typeChipActive]}
+              hitSlop={hitSlopFor(MIN_TOUCH, CHIP_HEIGHT)}
+              accessibilityRole="button"
+              accessibilityLabel="Mostrar a agenda fixa: Missas, Confissões e outros horários"
+              accessibilityState={{ selected: showFixed }}
             >
               <Ionicons
                 name="repeat"
                 size={12}
-                color={showFixed ? colors.highlight : colors.textSecondary}
+                color={showFixed ? colors.onPrimary : colors.textSecondary}
                 style={styles.typeChipIcon}
               />
               <Text style={[styles.typeChipText, showFixed && styles.typeChipTextActive]}>
@@ -986,12 +1135,17 @@ export default function CalendarScreen() {
                   key={type}
                   onPress={() => setSelectedType(type as EventType | 'ALL')}
                   style={[styles.typeChip, isActive && styles.typeChipActive]}
+                  hitSlop={hitSlopFor(MIN_TOUCH, CHIP_HEIGHT)}
+                  accessibilityRole="button"
+                  accessibilityLabel={type === 'ALL' ? 'Todos os tipos' : label}
+                  accessibilityState={{ selected: isActive }}
                 >
                   {type !== 'ALL' && (
                     <View
                       style={[
                         styles.typeDot,
-                        { backgroundColor: getEventTypeColor(type as EventType) },
+                        { backgroundColor: typeColor(type) },
+                        isActive && styles.typeDotOnActive,
                       ]}
                     />
                   )}
@@ -1012,29 +1166,45 @@ export default function CalendarScreen() {
               normalmente.
             </Text>
           </View>
-        ) : eventsError ? (
-          <Pressable
-            style={styles.planNotice}
-            onPress={() => loadEvents(true)}
-            accessibilityRole="button"
-            accessibilityLabel="Não foi possível carregar os eventos. Tentar de novo"
-          >
-            <Ionicons name="cloud-offline-outline" size={15} color={colors.textSecondary} />
-            <Text style={styles.planNoticeText}>
-              Não foi possível carregar os eventos — toque para tentar de novo. Os horários fixos continuam abaixo.
-            </Text>
-          </Pressable>
+        ) : null}
+        {loadNotice ? (
+          <Notice
+            tone={loadNotice.tone}
+            message={loadNotice.message}
+            actionLabel="Tentar de novo"
+            onAction={retryLoad}
+            style={styles.loadNotice}
+          />
         ) : null}
 
-        {viewMode === 'calendar' ? (
+        {nothingLoaded ? (
+          <ErrorState
+            error={fixedError}
+            title="Não foi possível carregar o calendário"
+            onRetry={retryLoad}
+            retrying={isRefreshing}
+          />
+        ) : viewMode === 'calendar' ? (
           <>
             <View style={styles.calBar}>
-              <Pressable style={styles.todayButton} onPress={goToToday}>
+              <Pressable
+                style={styles.todayButton}
+                onPress={goToToday}
+                hitSlop={hitSlopFor(MIN_TOUCH, CHIP_HEIGHT)}
+                accessibilityRole="button"
+                accessibilityLabel="Ir para hoje"
+              >
                 <Ionicons name="today-outline" size={14} color={colors.highlight} />
                 <Text style={styles.todayButtonText}>Hoje</Text>
               </Pressable>
               {monthCollapsed && (
-                <Pressable style={styles.todayButton} onPress={() => setMonthCollapsed(false)}>
+                <Pressable
+                  style={styles.todayButton}
+                  onPress={() => setMonthCollapsed(false)}
+                  hitSlop={hitSlopFor(MIN_TOUCH, CHIP_HEIGHT)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Mostrar o mês inteiro"
+                >
                   <Ionicons name="chevron-up" size={14} color={colors.highlight} />
                   <Text style={styles.todayButtonText}>Mês inteiro</Text>
                 </Pressable>
@@ -1056,7 +1226,7 @@ export default function CalendarScreen() {
             )}
 
             <View style={styles.eventsContainer}>
-              <Text style={styles.eventsTitle}>
+              <Text style={styles.eventsTitle} accessibilityRole="header">
                 Eventos em {formatToBrazilianDate(selectedDate, 'dd/MM/yyyy')}
               </Text>
               <ScrollView
@@ -1095,9 +1265,16 @@ export default function CalendarScreen() {
                     key={item.key}
                     style={[styles.allDayChip, { borderLeftColor: eventColor(item.event) }]}
                     onPress={() => openEventDetails(item.event)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${item.event.title}, ${
+                      item.meta.isMultiDay ? item.meta.rangeLabel : 'dia todo'
+                    }${isOff(item.event) ? ', cancelado' : ''}`}
+                    accessibilityHint="Abre os detalhes"
                   >
                     <Ionicons name="calendar-outline" size={12} color={colors.highlight} />
-                    <Text style={styles.allDayChipText} numberOfLines={1}>{item.event.title}</Text>
+                    <Text style={[styles.allDayChipText, isOff(item.event) && styles.eventTitleOff]} numberOfLines={1}>
+                      {item.event.title}
+                    </Text>
                   </Pressable>
                 ))}
               </View>
@@ -1114,7 +1291,8 @@ export default function CalendarScreen() {
                   scrollToFirst
                   format24h
                   onEventPress={(e: any) => {
-                    const found = events.find((ev) => ev.id === e.id);
+                    // Inclui a agenda fixa (missas, confissões): os blocos mais comuns da Semana
+                    const found = filteredEvents.find((ev) => ev.id === e.id);
                     if (found) openEventDetails(found);
                   }}
                   theme={calendarTheme}
@@ -1155,7 +1333,11 @@ export default function CalendarScreen() {
           onRequestClose={closeEventDetails}
         >
           <View style={styles.modalOverlay}>
-            <View style={styles.modalContent}>
+            {/* Android edge-to-edge: a folha desenha sob a barra de navegação */}
+            <View
+              style={[styles.modalContent, { paddingBottom: 20 + insets.bottom, marginTop: insets.top + 24 }]}
+              accessibilityViewIsModal
+            >
               <ScrollView showsVerticalScrollIndicator={false}>
                 {selectedEvent && (
                   <>
@@ -1166,24 +1348,27 @@ export default function CalendarScreen() {
                           { backgroundColor: eventColor(selectedEvent) },
                         ]}
                       >
-                        <Text style={styles.modalTypeText}>
-                          {selectedEvent.isFixed ? `🕐 ${eventLabel(selectedEvent)}` : eventLabel(selectedEvent)}
+                        {selectedEvent.isFixed && (
+                          <Ionicons name="repeat" size={12} color={textOn(eventColor(selectedEvent))} />
+                        )}
+                        <Text style={[styles.modalTypeText, { color: textOn(eventColor(selectedEvent)) }]}>
+                          {eventLabel(selectedEvent)}
                         </Text>
                       </View>
-                      <TouchableOpacity accessibilityRole="button" accessibilityLabel="Fechar" onPress={closeEventDetails} style={styles.closeButton}>
-                        <Text style={styles.closeButtonText}>✕</Text>
-                      </TouchableOpacity>
+                      <IconButton icon="times" label="Fechar" color={colors.textSecondary} onPress={closeEventDetails} />
                     </View>
 
-                    <Text style={styles.modalTitle}>{selectedEvent.title}</Text>
-                    {selectedEvent.cancelled && (
-                      <Text style={[styles.eventOffText, { fontSize: 15, marginBottom: 10 }]}>
-                        Não haverá nesta data{selectedEvent.cancelReason ? ` — ${selectedEvent.cancelReason}` : ''}
+                    <Text style={styles.modalTitle} accessibilityRole="header">{selectedEvent.title}</Text>
+                    {isOff(selectedEvent) && (
+                      <Text style={[styles.eventOffText, styles.modalOffText]}>
+                        {selectedEvent.isFixed
+                          ? `Não haverá nesta data${selectedEvent.cancelReason ? ` — ${selectedEvent.cancelReason}` : ''}`
+                          : 'Este evento foi cancelado.'}
                       </Text>
                     )}
 
                     <View style={styles.modalInfoRow}>
-                      <Text style={styles.modalLabel}>📅 Data e Hora:</Text>
+                      <Text style={styles.modalLabel}>Data e hora</Text>
                       <Text style={styles.modalValue}>
                         {(() => {
                           const meta = getEventDateMeta(selectedEvent);
@@ -1205,22 +1390,25 @@ export default function CalendarScreen() {
                     </View>
 
                     <View style={styles.modalInfoRow}>
-                      <Text style={styles.modalLabel}>📍 Local:</Text>
+                      <Text style={styles.modalLabel}>Local</Text>
                       <Text style={styles.modalValue}>{selectedEvent.location || 'A definir'}</Text>
                     </View>
 
                     {selectedEvent.description && (
                       <View style={styles.modalDescriptionContainer}>
-                        <Text style={styles.modalLabel}>📝 Descrição:</Text>
+                        <Text style={styles.modalLabel}>Descrição</Text>
                         <Text style={styles.modalDescription}>{selectedEvent.description}</Text>
                       </View>
                     )}
 
-                    {/* Adicionar à agenda nativa do celular */}
+                    {/* Adicionar à agenda nativa do celular (não para o que não vai acontecer) */}
+                    {!isOff(selectedEvent) && (
                     <TouchableOpacity
                       style={styles.addToCalendarButton}
                       onPress={() => handleAddToDeviceCalendar(selectedEvent)}
                       disabled={addingToCalendar}
+                      accessibilityRole="button"
+                      accessibilityState={{ busy: addingToCalendar }}
                     >
                       {addingToCalendar ? (
                         <ActivityIndicator size="small" color={colors.highlight} />
@@ -1231,11 +1419,12 @@ export default function CalendarScreen() {
                         </>
                       )}
                     </TouchableOpacity>
+                    )}
 
                     {/* Escalas de Serviço (não se aplica à agenda fixa) */}
                     {!selectedEvent.isFixed && (
                     <View style={styles.serviceRosterSection}>
-                      <Text style={styles.serviceRosterSectionTitle}>📋 Escalas de Serviço</Text>
+                      <Text style={styles.serviceRosterSectionTitle} accessibilityRole="header">Escalas de Serviço</Text>
 
                       {isLoadingRosters ? (
                         <View style={styles.rostersLoading}>
@@ -1286,11 +1475,12 @@ export default function CalendarScreen() {
                           })()
                         ))
                       ) : rostersError ? (
-                        <View style={styles.noRosters}>
-                          <Text style={[styles.noRostersText, { color: colors.error }]}>
-                            Não foi possível carregar as escalas. Verifique sua conexão.
-                          </Text>
-                        </View>
+                        <ErrorState
+                          compact
+                          error={rostersError}
+                          title="Não foi possível carregar as escalas"
+                          onRetry={() => loadRosters(selectedEvent)}
+                        />
                       ) : (
                         <View style={styles.noRosters}>
                           <Text style={styles.noRostersText}>
@@ -1301,7 +1491,7 @@ export default function CalendarScreen() {
                     </View>
                     )}
 
-                    <TouchableOpacity style={styles.modalCloseButton} onPress={closeEventDetails}>
+                    <TouchableOpacity style={styles.modalCloseButton} onPress={closeEventDetails} accessibilityRole="button">
                       <Text style={styles.modalCloseButtonText}>Fechar</Text>
                     </TouchableOpacity>
                   </>
@@ -1360,9 +1550,9 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       alignSelf: 'flex-start',
     },
     refreshButton: {
-      width: 34,
-      height: 34,
-      borderRadius: 17,
+      width: MIN_TOUCH,
+      height: MIN_TOUCH,
+      borderRadius: MIN_TOUCH / 2,
       backgroundColor: colors.surface,
       alignItems: 'center',
       justifyContent: 'center',
@@ -1370,6 +1560,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     viewToggleButton: {
       flexDirection: 'row',
       alignItems: 'center',
+      minHeight: TOGGLE_HEIGHT,
       paddingHorizontal: 12,
       paddingVertical: 6,
       borderRadius: 999,
@@ -1384,7 +1575,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       color: colors.textSecondary,
     },
     viewToggleTextActive: {
-      color: colors.textInverse,
+      color: colors.onPrimary,
     },
     searchBar: {
       flexDirection: 'row',
@@ -1392,7 +1583,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.card,
       borderRadius: 12,
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       paddingHorizontal: 12,
       paddingVertical: 8,
       marginBottom: 10,
@@ -1407,21 +1598,25 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     typeFilters: {
       paddingRight: 8,
+      // Espaço para o hitSlop dos chips (o Android não aceita toque fora da rolagem)
+      paddingVertical: (MIN_TOUCH - CHIP_HEIGHT) / 2,
     },
     typeChip: {
       flexDirection: 'row',
       alignItems: 'center',
+      minHeight: CHIP_HEIGHT,
       paddingHorizontal: 12,
       paddingVertical: 6,
       borderRadius: 999,
       backgroundColor: colors.card,
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       marginRight: 8,
     },
+    // Selecionado = cheio na cor de ação (mesmo padrão do Chip do app)
     typeChipActive: {
-      backgroundColor: colors.highlightLight,
-      borderColor: colors.highlight,
+      backgroundColor: colors.primary,
+      borderColor: colors.primary,
     },
     typeChipText: {
       fontSize: 12,
@@ -1429,13 +1624,17 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       color: colors.textSecondary,
     },
     typeChipTextActive: {
-      color: colors.highlight,
+      color: colors.onPrimary,
     },
     typeDot: {
       width: 8,
       height: 8,
       borderRadius: 4,
       marginRight: 6,
+    },
+    typeDotOnActive: {
+      borderWidth: 1,
+      borderColor: colors.onPrimary,
     },
     typeChipIcon: {
       marginRight: 6,
@@ -1600,18 +1799,17 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderColor: colors.border,
     },
     planNoticeText: { flex: 1, fontSize: 13, lineHeight: 18, color: colors.textSecondary },
+    loadNotice: { marginHorizontal: 16, marginTop: 8, marginBottom: 4 },
     eventLocation: {
       fontSize: 14,
       color: colors.textSecondary,
     },
     favoriteButton: {
-      paddingHorizontal: 6,
-      paddingVertical: 4,
-      marginRight: 6,
+      marginRight: 2,
     },
     noEvents: {
       fontSize: 16,
-      color: colors.textTertiary,
+      color: colors.textSecondary,
       textAlign: 'center',
       marginTop: 20,
     },
@@ -1626,6 +1824,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     todayButton: {
       flexDirection: 'row',
       alignItems: 'center',
+      minHeight: CHIP_HEIGHT,
       gap: 5,
       paddingHorizontal: 12,
       paddingVertical: 6,
@@ -1676,9 +1875,6 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderBottomWidth: 1,
       borderBottomColor: colors.border,
     },
-    weekNav: {
-      padding: 6,
-    },
     weekDay: {
       flex: 1,
       alignItems: 'center',
@@ -1702,7 +1898,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginTop: 2,
     },
     weekDayTextSel: {
-      color: colors.textInverse,
+      color: colors.onPrimary,
     },
     weekDayToday: {
       color: colors.highlight,
@@ -1784,21 +1980,20 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 15,
     },
     modalTypeTag: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 5,
       paddingHorizontal: 12,
       paddingVertical: 6,
       borderRadius: 15,
     },
     modalTypeText: {
-      color: '#fff',
       fontWeight: '600',
       fontSize: 12,
     },
-    closeButton: {
-      padding: 5,
-    },
-    closeButtonText: {
-      fontSize: 20,
-      color: colors.textTertiary,
+    modalOffText: {
+      fontSize: 15,
+      marginBottom: 10,
     },
     modalTitle: {
       fontSize: 22,
@@ -1908,7 +2103,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginRight: 10,
     },
     memberAvatarText: {
-      color: '#fff',
+      color: colors.onPrimary,
       fontWeight: 'bold',
       fontSize: 14,
     },
@@ -1961,7 +2156,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginTop: 10,
     },
     modalCloseButtonText: {
-      color: '#fff',
+      color: colors.onPrimary,
       fontSize: 16,
       fontWeight: '600',
     },

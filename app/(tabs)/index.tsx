@@ -12,10 +12,13 @@ import {
   Alert,
   Linking,
   AppState,
+  RefreshControl,
+  AccessibilityInfo,
 } from 'react-native';
+import axios from 'axios';
 // SafeAreaView da safe-area-context: o do react-native só vale no iOS (no Android
 // com edge-to-edge o topo ficava sob o relógio/bateria)
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
 import { format } from 'date-fns';
@@ -36,9 +39,15 @@ import {
 } from '../../src/services/catechesisService';
 import { CATECHESIS_CONSENT_TEXT } from '../../src/constants/catechesisConsent';
 import { useColors } from '../../src/context/ThemeContext';
+import { textOn } from '../../src/constants/Colors';
+import { useEventTypeColor } from '../../src/hooks/useThemedStyles';
+import { useFontScale } from '../../src/hooks/useFontScale';
+import { CachedDataNotice, ErrorState, IconButton, MIN_TOUCH, describeLoadError } from '../../src/components/ui';
+import { getErrorMessage } from '../../src/config/api';
 import { useNotifications } from '../../src/context/NotificationContext';
 import { useEntitlements, usePlanLock } from '../../src/context/EntitlementsContext';
 import {
+  countUnseenNotices,
   haveMassSuspensionsChanged,
   isForegroundRescheduleDue,
   markNotificationsRescheduled,
@@ -47,11 +56,11 @@ import { useFocusedInterval } from '../../src/hooks/useFocusedInterval';
 import UserAvatar from '../../src/components/UserAvatar';
 import { getDisabledMobileFeatures } from '../../src/services/settingsService';
 import { FontAwesome5 } from '@expo/vector-icons';
-import { getUpcomingEvents, Event, getEventTypeLabel, getEventTypeColor } from '../../src/services/eventService';
-import { getTodayLiturgy, LiturgyData, LiturgyReading } from '../../src/services/liturgyService';
+import { getUpcomingEvents, Event, getEventTypeLabel } from '../../src/services/eventService';
+import { getTodayLiturgyWithCache, LiturgyData, LiturgyReading } from '../../src/services/liturgyService';
 import { track, useTrackScreen } from '../../src/services/analytics';
 import {
-  getMassSchedules,
+  getMassSchedulesWithCache,
   getFavoriteMassSchedules,
   addFavoriteMassSchedule,
   removeFavoriteMassSchedule,
@@ -60,7 +69,12 @@ import {
   FixedOccurrence,
 } from '../../src/services/massScheduleService';
 import { aoVivo, horaDe, intervalo } from '../../src/utils/aoVivo';
-import { MassSchedule } from '../../src/types';
+import {
+  MassSchedule,
+  MassScheduleType,
+  massScheduleTypeLabels,
+  massScheduleTypePluralLabels,
+} from '../../src/types';
 import {
   chaveDaquiA,
   chaveDoDia,
@@ -71,8 +85,8 @@ import {
   suspensaoNoDia,
   suspensoesDe,
 } from '../../src/utils/suspensoes';
-import { formatDateBR, formatDateTimeBR } from '../../src/utils/dateUtils';
-import { dataCivilComHora, formatarDataCivil } from '../../src/utils/dataCivil';
+import { formatDateBR } from '../../src/utils/dateUtils';
+import { chaveDataCivil, dataCivilComHora, formatarDataCivil } from '../../src/utils/dataCivil';
 import {
   ClergyMessage,
   getClergyMessages,
@@ -87,6 +101,15 @@ function greetingByHour(): string {
   return 'Boa noite';
 }
 
+/** Link de texto ao lado do título da seção (≈ 18 pt de altura): alvo completado até 44 pt */
+const SECTION_LINK_HIT_SLOP = { top: 14, bottom: 14, left: 10, right: 10 };
+
+/** "Terça-feira, 22 de dezembro": só a primeira letra maiúscula (o capitalize do estilo punha "De Dezembro") */
+function heroDateLabel(date: Date): string {
+  const text = format(date, "EEEE, d 'de' MMMM", { locale: ptBR });
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 function firstNameOf(name?: string): string {
   return (name || '').trim().split(/\s+/)[0] || 'Fiel';
 }
@@ -98,6 +121,21 @@ function initialsOf(name?: string): string {
 }
 
 const SHORT_DAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+
+/** Ordem das abas da agenda fixa no Início (só aparecem os tipos cadastrados) */
+const FIXED_TYPE_ORDER: MassScheduleType[] = ['MASS', 'WORD_CELEBRATION', 'CONFESSION', 'ADORATION', 'ROSARY'];
+
+/** Tipos que contam para a "Próxima celebração" (capela sem padre toda semana tem a Celebração da Palavra) */
+const CELEBRATION_TYPES: MassScheduleType[] = ['MASS', 'WORD_CELEBRATION'];
+
+/** "Hoje não haverá {…} das 19:00" */
+const SUSPENDED_TODAY_NAME: Record<MassScheduleType, string> = {
+  MASS: 'a Missa',
+  WORD_CELEBRATION: 'a Celebração da Palavra',
+  CONFESSION: 'o atendimento de Confissão',
+  ADORATION: 'a Adoração',
+  ROSARY: 'o Terço',
+};
 
 /**
  * Separa o texto de uma leitura em versículos, para exibir um por linha.
@@ -196,6 +234,30 @@ function suspensasDeHoje(
     .map(({ s, c }) => ({ schedule: s, reason: c?.reason ?? null }));
 }
 
+/** Dia (aaaa-mm-dd) do horário de data única; null nos semanais/mensais */
+function specialDayOf(schedule: MassSchedule): string | null {
+  return schedule.isSpecial ? chaveDataCivil(schedule.specialDate) : null;
+}
+
+/**
+ * Texto da falha da liturgia. Com resposta do servidor (ex.: 503 "Liturgia
+ * indisponível no momento", quando a fonte de terceiros cai), mostra a mensagem
+ * dele — a internet do fiel está funcionando. Sem resposta, o texto de conexão.
+ */
+function liturgyErrorTexts(error: unknown): { title: string; message: string } {
+  if (axios.isAxiosError(error) && error.response) {
+    return { title: 'Liturgia indisponível agora', message: getErrorMessage(error) };
+  }
+  const info = describeLoadError(error);
+  return { title: 'Não foi possível carregar a liturgia', message: `${info.title}. ${info.message}` };
+}
+
+/** Vídeo da Palavra Pastoral só abre com https:// (mensagens antigas podiam ter outro esquema) */
+function safeVideoUrl(url?: string | null): string | null {
+  const trimmed = (url || '').trim();
+  return /^https:\/\/\S+$/i.test(trimmed) ? trimmed : null;
+}
+
 export default function HomeScreen() {
   const { user } = useAuth();
 
@@ -208,6 +270,8 @@ export default function HomeScreen() {
   useTrackScreen('screen_home');
 
   const [overview, setOverview] = useState<CoordinatorOverview | null>(null);
+  // "Puxar para atualizar" incrementa e refaz as pendências
+  const [overviewReloadKey, setOverviewReloadKey] = useState(0);
   useEffect(() => {
     if (!isCoordinatorRole) {
       setOverview(null);
@@ -220,8 +284,11 @@ export default function HomeScreen() {
     return () => {
       cancelled = true;
     };
-  }, [isCoordinatorRole, activeCommunityId]);
+  }, [isCoordinatorRole, activeCommunityId, overviewReloadKey]);
   const colors = useColors();
+  const eventTypeColor = useEventTypeColor();
+  const { isLarge: largeFont } = useFontScale();
+  const insets = useSafeAreaInsets();
   const router = useRouter();
   const { rescheduleEventNotifications } = useNotifications();
   // Lembretes dos favoritos ao voltar ao primeiro plano (R3#55): suspensões
@@ -263,25 +330,33 @@ export default function HomeScreen() {
   const [catechesisClassCount, setCatechesisClassCount] = useState(0);
   // Matrículas da família com o termo da catequese ainda sem resposta (M8)
   const [consentPendingCount, setConsentPendingCount] = useState(0);
-  const [massSchedules, setMassSchedules] = useState<MassSchedule[]>([]);
+  // Agenda fixa inteira da comunidade (Missa, Celebração da Palavra, Confissão, Adoração, Terço)
+  const [fixedSchedules, setFixedSchedules] = useState<MassSchedule[]>([]);
+  // Lista mostrada é a cópia salva no aparelho (sem internet / servidor fora)
+  const [fixedCache, setFixedCache] = useState<{ cachedAt: number; error: unknown } | null>(null);
   const [favoriteMassScheduleIds, setFavoriteMassScheduleIds] = useState<string[]>([]);
   const [isLoadingMassSchedules, setIsLoadingMassSchedules] = useState(true);
   const [upcomingEventsError, setUpcomingEventsError] = useState(false);
   // Tocar em "tentar de novo" (B30) incrementa e refaz a busca
   const [upcomingReloadKey, setUpcomingReloadKey] = useState(0);
   const [massSchedulesError, setMassSchedulesError] = useState(false);
-  const [liturgyError, setLiturgyError] = useState(false);
+  // Falha da última carga da liturgia (com o erro, para dizer se foi a conexão ou o servidor)
+  const [liturgyError, setLiturgyError] = useState<{ error: unknown } | null>(null);
+  const [liturgyCache, setLiturgyCache] = useState<{ cachedAt: number; error: unknown } | null>(null);
+  // Atalho "Liturgia" tocado sem a liturgia na tela: carrega e abre ao chegar
+  const [liturgyOpening, setLiturgyOpening] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   // Palavra do Pastor (mensagens do clero)
   const [clergyMessages, setClergyMessages] = useState<ClergyMessage[]>([]);
   const [isLoadingClergy, setIsLoadingClergy] = useState(true);
-  const [clergyFromCache, setClergyFromCache] = useState(false);
+  // Mensagens da cópia salva no aparelho (sem internet / servidor fora)
+  const [clergyCache, setClergyCache] = useState<{ cachedAt: number; error: unknown } | null>(null);
   const [clergyError, setClergyError] = useState(false);
   const [clergyReloadKey, setClergyReloadKey] = useState(0);
 
-  // Confissão (horário fixo, grátis): ao lado das missas, com filtro próprio
-  const [confessionSchedules, setConfessionSchedules] = useState<MassSchedule[]>([]);
-  const [fixedTab, setFixedTab] = useState<'MASS' | 'CONFESSION'>('MASS');
+  // Aba da agenda fixa (um tipo por aba; só os tipos cadastrados aparecem)
+  const [fixedTab, setFixedTab] = useState<MassScheduleType>('MASS');
   // Ocorrências de HOJE em andamento (servidor novo: `happeningNow`), por horário
   const [liveToday, setLiveToday] = useState<Record<string, FixedOccurrence>>({});
   // A consulta do "agora" já respondeu para a comunidade em foco: passa a ser
@@ -319,12 +394,13 @@ export default function HomeScreen() {
       setIsLoadingClergy(true);
       setClergyError(false);
       try {
-        const { messages, fromCache } = await getClergyMessages(5, activeCommunityId);
+        const { messages, fromCache, cachedAt, error: cacheError } = await getClergyMessages(5, activeCommunityId);
         setClergyMessages(messages.slice(0, 3));
-        setClergyFromCache(fromCache);
+        setClergyCache(fromCache ? { cachedAt: cachedAt ?? Date.now(), error: cacheError } : null);
         trackClergyPlan(null);
       } catch (error) {
         setClergyMessages([]);
+        setClergyCache(null);
         // Palavra Pastoral fora do plano da comunidade: o bloco some, sem erro
         if (!trackClergyPlan(error)) {
           console.error('Erro ao carregar Palavra do Pastor:', error);
@@ -410,10 +486,18 @@ export default function HomeScreen() {
       }
       void loadLiveToday(communityId);
       try {
-        const schedules = await getMassSchedules(communityId);
+        const result = await getMassSchedulesWithCache(communityId);
         if (fixedCommunityRef.current !== communityId) return;
-        setMassSchedules(schedules.filter((schedule) => schedule.type === 'MASS'));
-        setConfessionSchedules(schedules.filter((schedule) => schedule.type === 'CONFESSION'));
+        // Data única que já passou some da lista (servidor novo já não manda;
+        // o atual e a cópia salva ainda podem trazer)
+        const today = chaveDaquiA(0);
+        setFixedSchedules(
+          result.data.filter((schedule) => {
+            const day = specialDayOf(schedule);
+            return !day || day >= today;
+          }),
+        );
+        setFixedCache(result.fromCache ? { cachedAt: result.cachedAt ?? Date.now(), error: result.error } : null);
         setMassSchedulesError(false);
         try {
           const favorites = await getFavoriteMassSchedules();
@@ -438,6 +522,7 @@ export default function HomeScreen() {
   useEffect(() => {
     setLiveToday({});
     setLiveLoaded(false);
+    setFixedCache(null);
     if (!activeCommunityId) {
       return;
     }
@@ -477,25 +562,128 @@ export default function HomeScreen() {
     if (communityId) void loadLiveToday(communityId);
   }, 60_000);
 
-  useEffect(() => {
-    const loadLiturgy = async () => {
-      setIsLoadingLiturgy(true);
-      setLiturgyError(false);
+  // Liturgia do dia. O Início fica montado enquanto o app vive: quem o traz do
+  // segundo plano no dia seguinte veria as leituras de ontem. Por isso guarda o
+  // dia LOCAL de cada carga (não `liturgy.date`, que é o dia de Brasília e nunca
+  // bateria em outro fuso) e recarrega quando o dia muda ou a última carga falhou.
+  const liturgyRef = useRef<LiturgyData | null>(null);
+  /** Dia local da liturgia na tela */
+  const liturgyShownDayRef = useRef<string | null>(null);
+  /** Dia local da última carga vinda do servidor (null = falhou ou veio da cópia salva) */
+  const liturgyFreshDayRef = useRef<string | null>(null);
+  /** Carga em andamento: quem pede de novo espera a mesma (atalho, puxar para atualizar) */
+  const liturgyInFlightRef = useRef<Promise<void> | null>(null);
+
+  const loadLiturgy = useCallback((silent = false): Promise<void> => {
+    if (liturgyInFlightRef.current) return liturgyInFlightRef.current;
+    const run = async () => {
+      const day = chaveDaquiA(0);
+      if (!silent) {
+        setIsLoadingLiturgy(true);
+        setLiturgyError(null);
+      }
       try {
-        const data = await getTodayLiturgy();
-        setLiturgy(data);
-        setExpandedReadings({});
-        setIsLiturgyModalVisible(false);
+        const result = await getTodayLiturgyWithCache(day);
+        const changed = liturgyRef.current?.date !== result.data.date;
+        liturgyRef.current = result.data;
+        liturgyShownDayRef.current = day;
+        liturgyFreshDayRef.current = result.fromCache ? null : day;
+        setLiturgy(result.data);
+        setLiturgyCache(result.fromCache ? { cachedAt: result.cachedAt ?? Date.now(), error: result.error } : null);
+        setLiturgyError(null);
+        // Só fecha a leitura aberta quando a liturgia é de fato outra
+        if (changed) {
+          setExpandedReadings({});
+          setIsLiturgyModalVisible(false);
+        }
       } catch (error) {
         console.error('Erro ao carregar liturgia do dia:', error);
-        setLiturgyError(true);
+        liturgyFreshDayRef.current = null;
+        // Atualização silenciosa com erro: a de hoje continua; a de outro dia sai da tela
+        if (!silent || liturgyShownDayRef.current !== day) {
+          liturgyRef.current = null;
+          liturgyShownDayRef.current = null;
+          setLiturgy(null);
+          setLiturgyCache(null);
+          setIsLiturgyModalVisible(false);
+          setLiturgyError({ error });
+        }
       } finally {
+        // Sempre: a carga da abertura pode ter sido a silenciosa do foco (a outra é ignorada)
         setIsLoadingLiturgy(false);
       }
     };
-
-    loadLiturgy();
+    const promise = run().finally(() => {
+      liturgyInFlightRef.current = null;
+    });
+    liturgyInFlightRef.current = promise;
+    return promise;
   }, []);
+
+  useEffect(() => {
+    void loadLiturgy();
+  }, [loadLiturgy]);
+
+  /** Ao voltar ao Início ou ao app: recarrega se o dia virou ou se a última carga não veio do servidor */
+  const refreshLiturgyIfStale = useCallback(() => {
+    if (liturgyFreshDayRef.current !== chaveDaquiA(0)) void loadLiturgy(true);
+  }, [loadLiturgy]);
+  useFocusEffect(
+    useCallback(() => {
+      refreshLiturgyIfStale();
+    }, [refreshLiturgyIfStale]),
+  );
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') refreshLiturgyIfStale();
+    });
+    return () => subscription.remove();
+  }, [refreshLiturgyIfStale]);
+  // Com o Início aberto na virada da meia-noite: troca pela liturgia do novo dia
+  useFocusedInterval(() => {
+    if (liturgyShownDayRef.current && liturgyShownDayRef.current !== chaveDaquiA(0)) void loadLiturgy(true);
+  }, 60_000);
+
+  /** Atalho "Liturgia": sem a liturgia na tela (carregando ou com erro), carrega e abre quando chegar */
+  const openLiturgyFromShortcut = async () => {
+    if (liturgyRef.current) {
+      setIsLiturgyModalVisible(true);
+      return;
+    }
+    if (liturgyOpening) return;
+    setLiturgyOpening(true);
+    AccessibilityInfo.announceForAccessibility('Carregando a liturgia…');
+    try {
+      await loadLiturgy();
+    } finally {
+      setLiturgyOpening(false);
+    }
+    if (liturgyRef.current) {
+      setIsLiturgyModalVisible(true);
+    } else {
+      Alert.alert(
+        'Liturgia indisponível',
+        'Não foi possível carregar a liturgia agora. Tente de novo em instantes.',
+        [{ text: 'OK' }],
+        { cancelable: true },
+      );
+    }
+  };
+
+  // Puxar para atualizar: eventos, Palavra Pastoral e pendências recarregam;
+  // horários e liturgia em silêncio (o que está na tela fica se a rede falhar)
+  const onRefresh = useCallback(async () => {
+    setRefreshing(true);
+    setUpcomingReloadKey((key) => key + 1);
+    setClergyReloadKey((key) => key + 1);
+    setOverviewReloadKey((key) => key + 1);
+    const communityId = fixedCommunityRef.current;
+    try {
+      await Promise.all([loadLiturgy(true), communityId ? loadMassSchedules(communityId, true) : Promise.resolve()]);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [loadLiturgy, loadMassSchedules]);
 
 
   const styles = createStyles(colors);
@@ -535,24 +723,37 @@ export default function HomeScreen() {
   };
 
   const favoriteMassScheduleSet = new Set(favoriteMassScheduleIds);
-  // Aba em uso: sem missa cadastrada, a comunidade que só tem confissão abre nela
-  const activeFixedTab: 'MASS' | 'CONFESSION' =
-    confessionSchedules.length === 0 ? 'MASS' : massSchedules.length === 0 ? 'CONFESSION' : fixedTab;
-  const visibleFixedSchedules = activeFixedTab === 'CONFESSION' ? confessionSchedules : massSchedules;
+  // Só os tipos conhecidos, na ordem das abas
+  const knownFixedSchedules = fixedSchedules.filter((schedule) => FIXED_TYPE_ORDER.includes(schedule.type));
+  const fixedTypes = FIXED_TYPE_ORDER.filter((type) => knownFixedSchedules.some((schedule) => schedule.type === type));
+  // Aba em uso: sem missa cadastrada, a comunidade abre no primeiro tipo que tiver
+  const activeFixedTab: MassScheduleType = fixedTypes.includes(fixedTab) ? fixedTab : fixedTypes[0] ?? 'MASS';
+  const visibleFixedSchedules = knownFixedSchedules.filter((schedule) => schedule.type === activeFixedTab);
+  const fixedSectionTitle =
+    fixedTypes.length === 0 || (fixedTypes.length === 1 && fixedTypes[0] === 'MASS')
+      ? 'Missas fixas'
+      : fixedTypes.length === 1
+        ? massScheduleTypePluralLabels[fixedTypes[0]]
+        : fixedTypes.length === 2 && fixedTypes[0] === 'MASS' && fixedTypes[1] === 'CONFESSION'
+          ? 'Missas e confissões'
+          : 'Horários fixos';
   const allMassSchedulesFavorited =
     visibleFixedSchedules.length > 0 &&
     visibleFixedSchedules.every((schedule) => favoriteMassScheduleSet.has(schedule.id));
 
-  /** Acontecendo agora? O servidor decide (campo do horário ou da ocorrência de hoje). */
+  /**
+   * Acontecendo agora? O servidor decide (campo do horário ou da ocorrência de
+   * hoje). Lista da cópia salva não diz nada sobre agora: sem selo.
+   */
   const isLiveNow = (schedule: MassSchedule) =>
-    liveLoaded ? !!liveToday[schedule.id] : schedule.happeningNow === true;
+    liveLoaded ? !!liveToday[schedule.id] : !fixedCache && schedule.happeningNow === true;
   /** Fim conhecido do horário: o informado pela equipe ou, em andamento, o da ocorrência. */
   const liveEndOf = (schedule: MassSchedule) =>
     intervalo(schedule.time, schedule.endTime) !== schedule.time
       ? String(schedule.endTime).slice(0, 5)
       : horaDe(liveToday[schedule.id]?.end);
   const fixedTitleOf = (schedule: MassSchedule) =>
-    schedule.notes || (schedule.type === 'CONFESSION' ? 'Confissão' : 'Santa Missa');
+    schedule.notes || (schedule.type === 'MASS' ? 'Santa Missa' : massScheduleTypeLabels[schedule.type] ?? 'Horário');
 
   const handleToggleMassScheduleFavorite = async (schedule: MassSchedule) => {
     const isFavorite = favoriteMassScheduleSet.has(schedule.id);
@@ -615,10 +816,17 @@ export default function HomeScreen() {
 
 
   // Próxima celebração = a mais próxima entre o próximo evento-missa e a próxima
-  // ocorrência das missas fixas (agenda semanal).
+  // ocorrência das missas e celebrações da Palavra fixas (agenda semanal).
   const nextCelebration = (() => {
     const now = new Date();
-    const candidates: { start: Date; title: string; location?: string; isFixed: boolean; isAllDay?: boolean }[] = [];
+    const candidates: {
+      start: Date;
+      title: string;
+      location?: string;
+      isFixed: boolean;
+      fixedType?: MassScheduleType;
+      isAllDay?: boolean;
+    }[] = [];
     if (nextMass) {
       const d = new Date(nextMass.startDate);
       if (!Number.isNaN(d.getTime())) {
@@ -631,13 +839,17 @@ export default function HomeScreen() {
         });
       }
     }
-    const fixed = nextFixedOccurrence(massSchedules, now);
+    const fixed = nextFixedOccurrence(
+      knownFixedSchedules.filter((schedule) => CELEBRATION_TYPES.includes(schedule.type)),
+      now,
+    );
     if (fixed) {
       candidates.push({
         start: fixed.date,
-        title: fixed.schedule.notes || 'Santa Missa',
+        title: fixedTitleOf(fixed.schedule),
         location: activeCommunityName ?? user?.community?.name,
         isFixed: true,
+        fixedType: fixed.schedule.type,
       });
     }
     if (candidates.length === 0) return null;
@@ -645,15 +857,11 @@ export default function HomeScreen() {
     return candidates[0];
   })();
 
-  // Missa fixa de hoje suspensa ("não haverá"): aviso bem visível na Próxima celebração
-  const todaySuspended = suspensasDeHoje(
-    [...massSchedules, ...confessionSchedules],
-    favoriteMassScheduleSet,
-    new Date(),
-  );
+  // Horário fixo de hoje suspenso ("não haverá"): aviso bem visível na Próxima celebração
+  const todaySuspended = suspensasDeHoje(knownFixedSchedules, favoriteMassScheduleSet, new Date());
 
-  // Missa/confissão em andamento agora (servidor novo): destaque no topo
-  const liveNow = [...massSchedules, ...confessionSchedules].filter(isLiveNow);
+  // Horário fixo em andamento agora (servidor novo): destaque no topo
+  const liveNow = knownFixedSchedules.filter(isLiveNow);
 
   const renderLiveNow = () => {
     if (liveNow.length === 0) return null;
@@ -685,10 +893,7 @@ export default function HomeScreen() {
             const motivo = motivoCurto(reason);
             return (
               <Text key={schedule.id} style={styles.suspendedText}>
-                {schedule.type === 'CONFESSION'
-                  ? 'Hoje não haverá o atendimento de Confissão das '
-                  : 'Hoje não haverá a Missa das '}
-                {schedule.time}
+                Hoje não haverá {SUSPENDED_TODAY_NAME[schedule.type] ?? 'o horário'} das {schedule.time}
                 {schedule.notes ? ` (${schedule.notes})` : ''}
                 {motivo ? ` — ${motivo}` : ''}
               </Text>
@@ -727,11 +932,15 @@ export default function HomeScreen() {
       );
     }
 
-    const { start, title, location, isFixed, isAllDay } = nextCelebration;
+    const { start, title, location, isFixed, fixedType, isAllDay } = nextCelebration;
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
     const diffDays = Math.round((new Date(start).setHours(0, 0, 0, 0) - startOfToday.getTime()) / 86400000);
     const relative = diffDays === 0 ? 'Hoje' : diffDays === 1 ? 'Amanhã' : `Em ${diffDays} dias`;
+    const when = isAllDay ? 'Dia todo' : format(start, 'HH:mm');
+    const meta = isFixed
+      ? `${fixedType === 'MASS' ? 'Missa fixa' : 'Horário fixo'}${location ? ` · ${location}` : ''}`
+      : location || 'A definir';
 
     return (
       <>
@@ -741,6 +950,9 @@ export default function HomeScreen() {
         style={styles.nextMassCard}
         activeOpacity={0.85}
         onPress={() => router.push('/(tabs)/calendar' as never)}
+        accessibilityRole="button"
+        accessibilityLabel={`${title}, ${format(start, "d 'de' MMMM", { locale: ptBR })}, ${relative.toLowerCase()}, ${isAllDay ? 'dia todo' : `às ${when}`}. ${meta}`}
+        accessibilityHint="Abre o calendário"
       >
         <View style={styles.nextMassDateBox}>
           <Text style={styles.nextMassDay}>{format(start, 'dd')}</Text>
@@ -749,13 +961,13 @@ export default function HomeScreen() {
         <View style={styles.nextMassInfo}>
           <View style={styles.nextMassBadge}>
             <FontAwesome5 name="clock" size={10} color={colors.primary} />
-            <Text style={styles.nextMassBadgeText}>{relative} · {isAllDay ? 'Dia todo' : format(start, 'HH:mm')}</Text>
+            <Text style={styles.nextMassBadgeText}>{relative} · {when}</Text>
           </View>
           <Text style={styles.nextMassTitle} numberOfLines={2}>{title}</Text>
           <View style={styles.nextMassMetaRow}>
             <FontAwesome5 name={isFixed ? 'church' : 'map-marker-alt'} size={11} color={colors.textTertiary} />
             <Text style={styles.nextMassMeta} numberOfLines={1}>
-              {isFixed ? `Missa fixa${location ? ` · ${location}` : ''}` : location || 'A definir'}
+              {meta}
             </Text>
           </View>
         </View>
@@ -801,31 +1013,37 @@ export default function HomeScreen() {
       );
     }
 
-    if (massSchedules.length === 0 && confessionSchedules.length === 0) {
+    if (knownFixedSchedules.length === 0) {
       return <Text style={styles.infoText}>Nenhum horário fixo cadastrado.</Text>;
     }
 
     return (
       <View style={styles.massScheduleList}>
-        {confessionSchedules.length > 0 && massSchedules.length > 0 ? (
+        {fixedCache ? (
+          <CachedDataNotice
+            cachedAt={fixedCache.cachedAt}
+            error={fixedCache.error}
+            onRetry={() => setMassReloadKey((key) => key + 1)}
+          />
+        ) : null}
+        {fixedTypes.length > 1 ? (
           <View style={styles.fixedTabs} accessibilityRole="tablist">
-            {([
-              { key: 'MASS', label: 'Missas' },
-              { key: 'CONFESSION', label: 'Confissões' },
-            ] as const).map((tab) => {
-              const active = activeFixedTab === tab.key;
-              const hasLive = (tab.key === 'CONFESSION' ? confessionSchedules : massSchedules).some(isLiveNow);
+            {fixedTypes.map((type) => {
+              const label = massScheduleTypePluralLabels[type];
+              const active = activeFixedTab === type;
+              const hasLive = knownFixedSchedules.some((schedule) => schedule.type === type && isLiveNow(schedule));
               return (
                 <Pressable
-                  key={tab.key}
+                  key={type}
                   style={[styles.fixedTab, active && styles.fixedTabActive]}
-                  onPress={() => setFixedTab(tab.key)}
+                  onPress={() => setFixedTab(type)}
+                  hitSlop={{ top: 4, bottom: 4 }}
                   accessibilityRole="tab"
                   accessibilityState={{ selected: active }}
-                  accessibilityLabel={hasLive ? `${tab.label}, acontecendo agora` : tab.label}
+                  accessibilityLabel={hasLive ? `${label}, acontecendo agora` : label}
                 >
                   {hasLive ? <View style={styles.fixedTabDot} /> : null}
-                  <Text style={[styles.fixedTabText, active && styles.fixedTabTextActive]}>{tab.label}</Text>
+                  <Text style={[styles.fixedTabText, active && styles.fixedTabTextActive]}>{label}</Text>
                 </Pressable>
               );
             })}
@@ -834,22 +1052,26 @@ export default function HomeScreen() {
         {visibleFixedSchedules.map((schedule) => {
           const isFavorite = favoriteMassScheduleSet.has(schedule.id);
           const live = isLiveNow(schedule);
+          // Data única (festa do padroeiro, Finados): a data no lugar do dia da semana
+          const specialDay = specialDayOf(schedule);
           return (
             <View key={schedule.id} style={[styles.massItem, isFavorite && styles.massItemFav]}>
               <View style={styles.massTimeBlock}>
-                <Text style={styles.massTimeDay}>{rotuloCurto(schedule)}</Text>
-                <Text style={styles.massTimeHour}>{schedule.time}</Text>
+                <Text style={styles.massTimeDay}>{specialDay ? diaMes(specialDay) : rotuloCurto(schedule)}</Text>
+                <Text style={styles.massTimeHour} numberOfLines={1}>
+                  {schedule.time}
+                </Text>
               </View>
               <View style={styles.massItemInfo}>
                 <Text style={styles.massItemTitle} numberOfLines={2}>
                   {fixedTitleOf(schedule)}
                 </Text>
                 <Text style={styles.massItemDay}>
-                  {descreverRecorrencia(schedule)}
+                  {specialDay ? `Dia ${formatarDataCivil(specialDay)} (data única)` : descreverRecorrencia(schedule)}
                   {intervalo(schedule.time, schedule.endTime) !== schedule.time
                     ? ` · ${intervalo(schedule.time, schedule.endTime)}`
                     : ''}
-                  {ehMensal(schedule) ? ' · uma vez por mês' : ''}
+                  {!specialDay && ehMensal(schedule) ? ' · uma vez por mês' : ''}
                 </Text>
                 {live ? (
                   <View style={styles.liveBadge} accessible accessibilityLabel="Acontecendo agora">
@@ -858,11 +1080,6 @@ export default function HomeScreen() {
                       Acontecendo agora{liveEndOf(schedule) ? ` · até ${liveEndOf(schedule)}` : ''}
                     </Text>
                   </View>
-                ) : null}
-                {schedule.isSpecial && schedule.specialDate ? (
-                  <Text style={styles.massScheduleSpecial}>
-                    Especial: {formatarDataCivil(schedule.specialDate)}
-                  </Text>
                 ) : null}
                 {(() => {
                   const linha = suspensionLine(schedule);
@@ -905,7 +1122,16 @@ export default function HomeScreen() {
     }
 
     if (liturgyError) {
-      return <Text style={styles.errorText}>Não foi possível carregar a liturgia. Verifique sua conexão.</Text>;
+      const texts = liturgyErrorTexts(liturgyError.error);
+      return (
+        <ErrorState
+          compact
+          error={liturgyError.error}
+          title={texts.title}
+          message={texts.message}
+          onRetry={() => void loadLiturgy()}
+        />
+      );
     }
 
     if (!liturgy) {
@@ -1034,6 +1260,15 @@ export default function HomeScreen() {
     };
 
     return (
+      <>
+      {liturgyCache ? (
+        <CachedDataNotice
+          cachedAt={liturgyCache.cachedAt}
+          error={liturgyCache.error}
+          onRetry={() => void loadLiturgy()}
+          style={{ marginBottom: 10 }}
+        />
+      ) : null}
       <Pressable
         style={styles.liturgyCard}
         onPress={() => setIsLiturgyModalVisible(true)}
@@ -1084,15 +1319,18 @@ export default function HomeScreen() {
           onRequestClose={() => setIsLiturgyModalVisible(false)}
         >
           <View style={styles.modalOverlay}>
-            <View style={styles.modalContent}>
+            {/* Android edge-to-edge: o Modal desenha sob a barra de navegação */}
+            <View style={[styles.modalContent, { paddingBottom: 20 + insets.bottom }]}>
               <View style={styles.modalHeader}>
-                <Text style={styles.modalTitle}>Liturgia do Dia</Text>
-                <TouchableOpacity
+                <Text style={styles.modalTitle} accessibilityRole="header">
+                  Liturgia do Dia
+                </Text>
+                <IconButton
+                  icon="times"
+                  label="Fechar a liturgia"
                   onPress={() => setIsLiturgyModalVisible(false)}
-                  accessibilityLabel="Fechar modal"
-                >
-                  <FontAwesome5 name="times" size={16} color={colors.text} />
-                </TouchableOpacity>
+                  style={{ marginRight: -10 }}
+                />
               </View>
               <Text style={styles.modalSubtitle}>{liturgy.liturgy}</Text>
               <Text style={styles.modalMeta}>
@@ -1105,6 +1343,7 @@ export default function HomeScreen() {
           </View>
         </Modal>
       </Pressable>
+      </>
     );
   };
 
@@ -1134,13 +1373,16 @@ export default function HomeScreen() {
       <View style={styles.upcomingList}>
         {upcomingEvents.map((event) => {
           const start = new Date(event.startDate);
-          const color = getEventTypeColor(event.type);
+          // Cor do tipo no tema atual (legível como texto no cartão claro e no escuro)
+          const color = eventTypeColor(event.type);
           return (
             <TouchableOpacity
               key={event.id}
               style={styles.upcomingItem}
               activeOpacity={0.8}
               onPress={() => router.push('/(tabs)/calendar' as never)}
+              accessibilityRole="button"
+              accessibilityHint="Abre o calendário"
             >
               <View style={[styles.upcomingDateBlock, { backgroundColor: color + '1A' }]}>
                 <Text style={[styles.upcomingDateDay, { color }]}>{format(start, 'dd')}</Text>
@@ -1156,7 +1398,7 @@ export default function HomeScreen() {
                 </Text>
               </View>
               <View style={[styles.upcomingTypePill, { backgroundColor: color }]}>
-                <Text style={styles.upcomingTypePillText}>{getEventTypeLabel(event.type)}</Text>
+                <Text style={[styles.upcomingTypePillText, { color: textOn(color) }]}>{getEventTypeLabel(event.type)}</Text>
               </View>
             </TouchableOpacity>
           );
@@ -1185,37 +1427,47 @@ export default function HomeScreen() {
     }
     return (
       <View>
-        {clergyFromCache && (
-          <Text style={styles.clergyCacheNote}>Sem conexão — mostrando as últimas mensagens salvas.</Text>
-        )}
-        {clergyMessages.map((message) => (
-          <View key={message.id} style={styles.clergyItem}>
-            <View style={styles.clergyHeader}>
-              <View style={styles.clergyLabelPill}>
-                <Text style={styles.clergyLabelText}>📜 {message.senderLabel || 'Palavra Pastoral'}</Text>
+        {clergyCache ? (
+          <CachedDataNotice
+            cachedAt={clergyCache.cachedAt}
+            error={clergyCache.error}
+            onRetry={() => setClergyReloadKey((key) => key + 1)}
+            style={{ marginBottom: 6 }}
+          />
+        ) : null}
+        {clergyMessages.map((message) => {
+          const videoUrl = safeVideoUrl(message.videoUrl);
+          return (
+            <View key={message.id} style={styles.clergyItem}>
+              <View style={styles.clergyHeader}>
+                <View style={styles.clergyLabelPill}>
+                  <Text style={styles.clergyLabelText}>{message.senderLabel || 'Palavra Pastoral'}</Text>
+                </View>
+                <View style={styles.clergyBadge}>
+                  <Text style={styles.clergyBadgeText}>{getAudienceLabel(message)}</Text>
+                </View>
               </View>
-              <View style={styles.clergyBadge}>
-                <Text style={styles.clergyBadgeText}>{getAudienceLabel(message)}</Text>
-              </View>
+              <Text style={styles.clergyTitle} numberOfLines={2}>{message.title}</Text>
+              <Text style={styles.clergyMeta}>
+                {message.senderTitle || message.sender?.name || 'Clero'} · {formatDateBR(message.publishedAt)}
+              </Text>
+              {message.body ? (
+                <Text style={styles.clergyBody} numberOfLines={4}>{message.body}</Text>
+              ) : null}
+              {videoUrl ? (
+                <TouchableOpacity
+                  style={styles.clergyVideoButton}
+                  onPress={() => Linking.openURL(videoUrl).catch(() => undefined)}
+                  accessibilityRole="link"
+                  accessibilityLabel={`Assistir vídeo: ${message.title}`}
+                >
+                  <FontAwesome5 name="play-circle" size={14} color={colors.primary} />
+                  <Text style={styles.clergyVideoText}>Assistir vídeo</Text>
+                </TouchableOpacity>
+              ) : null}
             </View>
-            <Text style={styles.clergyTitle} numberOfLines={2}>{message.title}</Text>
-            <Text style={styles.clergyMeta}>
-              {message.senderTitle || message.sender?.name || 'Clero'} · {formatDateBR(message.publishedAt)}
-            </Text>
-            {message.body ? (
-              <Text style={styles.clergyBody} numberOfLines={4}>{message.body}</Text>
-            ) : null}
-            {message.videoUrl ? (
-              <TouchableOpacity
-                style={styles.clergyVideoButton}
-                onPress={() => Linking.openURL(message.videoUrl!).catch(() => undefined)}
-              >
-                <FontAwesome5 name="play-circle" size={14} color={colors.primary} />
-                <Text style={styles.clergyVideoText}>Assistir vídeo</Text>
-              </TouchableOpacity>
-            ) : null}
-          </View>
-        ))}
+          );
+        })}
       </View>
     );
   };
@@ -1250,6 +1502,25 @@ export default function HomeScreen() {
     }, [user?.id]),
   );
 
+  // Número no sino: avisos que chegaram depois da última abertura da central.
+  // Reconta a cada volta ao Início (a central zera ao ser aberta).
+  const [unseenNotices, setUnseenNotices] = useState(0);
+  useFocusEffect(
+    useCallback(() => {
+      if (!user?.id) {
+        setUnseenNotices(0);
+        return;
+      }
+      let cancelled = false;
+      void countUnseenNotices().then((count) => {
+        if (!cancelled) setUnseenNotices(count);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [user?.id]),
+  );
+
   // Recursos desligados pelo administrador do sistema (Configurações → Aplicativo)
   const [hiddenFeatures, setHiddenFeatures] = useState<Set<string>>(new Set());
   useEffect(() => {
@@ -1270,9 +1541,29 @@ export default function HomeScreen() {
     { key: 'pastorals', icon: 'users', label: 'Pastorais', route: '/(tabs)/pastorals' },
     { key: 'liturgy', icon: 'book-open', label: 'Liturgia', kind: 'liturgy' },
   ];
-  const quickActions = allQuickActions.filter((action) => feat(action.key));
+  // Atalhos grátis que ocupam o lugar dos que não valem para esta pessoa/comunidade
+  const freeQuickActions: QuickAction[] = [
+    { key: 'nearby-masses', icon: 'map-marked-alt', label: 'Missas por perto', route: '/nearby-masses' },
+    ...(activeCommunityId
+      ? [{ key: 'community-schedules', icon: 'clock', label: 'Horários', route: `/comunidade/${activeCommunityId}` }]
+      : []),
+  ];
+  // Mesma regra da aba "Minha Escala" (só quem serve em pastoral) e do plano da
+  // comunidade: nada de levar o fiel a uma tela "não ativo nesta comunidade"
+  const quickActionAvailable = (action: QuickAction) => {
+    if (!feat(action.key)) return false;
+    if (action.key === 'my-schedule') {
+      return !!user?.pastoralIds?.length && !isLockedFor('schedules', activeCommunityId);
+    }
+    if (action.key === 'pastorals') return !isLockedFor('pastorals', activeCommunityId);
+    return true;
+  };
+  const quickActions = [...allQuickActions, ...freeQuickActions].filter(quickActionAvailable).slice(0, 4);
 
   const liturgyDot = getLiturgicalColor(liturgy?.liturgicalColor);
+  const heroCommunityLabel = activeCommunityName
+    ? `${activeCommunityName}${isSecondaryActive ? ' · secundária' : ''}`
+    : [user?.parish?.name, user?.community?.name].filter(Boolean).join(' · ') || 'Definir minha comunidade';
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
@@ -1280,6 +1571,17 @@ export default function HomeScreen() {
         style={styles.scrollView}
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void onRefresh()}
+            tintColor={colors.primary}
+            colors={[colors.primary]}
+            progressBackgroundColor={colors.card}
+            title="Atualizando…"
+            titleColor={colors.textSecondary}
+          />
+        }
       >
         {/* HERO */}
         <LinearGradient
@@ -1293,16 +1595,25 @@ export default function HomeScreen() {
               <Text style={styles.heroGreeting}>{greetingByHour()},</Text>
               <Text style={styles.heroName} numberOfLines={1}>{firstNameOf(user?.name)}</Text>
               <Text style={styles.heroSub} numberOfLines={1}>
-                {format(new Date(), "EEE, d 'de' MMMM", { locale: ptBR })}
+                {heroDateLabel(new Date())}
               </Text>
             </View>
-            <TouchableOpacity accessibilityRole="button" accessibilityLabel="Avisos"
+            <TouchableOpacity accessibilityRole="button"
+              accessibilityLabel={
+                unseenNotices > 0
+                  ? `Avisos, ${unseenNotices} ${unseenNotices === 1 ? 'novo' : 'novos'}`
+                  : 'Avisos'
+              }
               style={styles.heroBell}
               activeOpacity={0.8}
               onPress={() => router.push('/notifications' as never)}
-              hitSlop={6}
             >
               <FontAwesome5 name="bell" size={16} color="#fff" />
+              {unseenNotices > 0 && (
+                <View style={styles.heroBellBadge}>
+                  <Text style={styles.heroBellBadgeText}>{unseenNotices > 99 ? '99+' : unseenNotices}</Text>
+                </View>
+              )}
             </TouchableOpacity>
             <TouchableOpacity accessibilityRole="button" accessibilityLabel="Meu perfil"
               activeOpacity={0.8}
@@ -1332,13 +1643,13 @@ export default function HomeScreen() {
               }
               setShowCommunityPicker(true);
             }}
+            accessibilityRole="button"
+            accessibilityLabel={`Comunidade em foco: ${heroCommunityLabel}`}
+            accessibilityHint={links.length > 1 ? 'Troca a comunidade em foco' : 'Abre a escolha da comunidade'}
           >
             <FontAwesome5 name="map-marker-alt" size={12} color="#fff" />
             <Text style={styles.heroCommunityText} numberOfLines={1}>
-              {activeCommunityName
-                ? `${activeCommunityName}${isSecondaryActive ? ' · secundária' : ''}`
-                : [user?.parish?.name, user?.community?.name].filter(Boolean).join(' · ') ||
-                  'Definir minha comunidade'}
+              {heroCommunityLabel}
             </Text>
             <FontAwesome5
               name={links.length > 1 ? 'exchange-alt' : 'chevron-right'}
@@ -1369,12 +1680,13 @@ export default function HomeScreen() {
                 borderTopLeftRadius: 18,
                 borderTopRightRadius: 18,
                 padding: 18,
-                paddingBottom: 30,
+                // Android edge-to-edge: a folha desenha sob a barra de navegação
+                paddingBottom: 30 + insets.bottom,
                 gap: 8,
               }}
               onPress={() => {}}
             >
-              <Text style={{ fontSize: 16, fontWeight: '800', color: colors.text }}>
+              <Text style={{ fontSize: 16, fontWeight: '800', color: colors.text }} accessibilityRole="header">
                 Comunidade em foco
               </Text>
               <Text style={{ fontSize: 13, color: colors.textSecondary, marginBottom: 6 }}>
@@ -1402,6 +1714,8 @@ export default function HomeScreen() {
                     void setActiveCommunity(link.communityId);
                     setShowCommunityPicker(false);
                   }}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: link.communityId === activeCommunityId }}
                 >
                   <FontAwesome5
                     name={link.isPrimary ? 'star' : 'link'}
@@ -1435,6 +1749,7 @@ export default function HomeScreen() {
                   setShowCommunityPicker(false);
                   router.push('/(tabs)/profile' as never);
                 }}
+                accessibilityRole="button"
               >
                 <Text style={{ color: colors.primary, fontWeight: '700' }}>
                   Gerenciar comunidades
@@ -1445,27 +1760,45 @@ export default function HomeScreen() {
         </Modal>
 
         {/* ATALHOS */}
-        <View style={styles.quickRow}>
-          {quickActions.map((action) => (
-            <TouchableOpacity
-              key={action.label}
-              style={styles.quickAction}
-              activeOpacity={0.8}
-              onPress={() => {
-                if (action.kind === 'liturgy') {
-                  if (liturgy) setIsLiturgyModalVisible(true);
-                } else if (action.route) {
-                  router.push(action.route as never);
-                }
-              }}
-            >
-              <View style={styles.quickIcon}>
-                <FontAwesome5 name={action.icon as never} size={18} color={colors.primary} />
-              </View>
-              <Text style={styles.quickLabel} numberOfLines={1}>{action.label}</Text>
-            </TouchableOpacity>
-          ))}
+        <View style={[styles.quickRow, largeFont && styles.quickRowLarge]}>
+          {quickActions.map((action) => {
+            const busy = action.kind === 'liturgy' && liturgyOpening;
+            return (
+              <TouchableOpacity
+                key={action.key}
+                style={[styles.quickAction, largeFont && styles.quickActionLarge]}
+                activeOpacity={0.8}
+                accessibilityRole="button"
+                accessibilityLabel={busy ? 'Liturgia, carregando' : action.label}
+                accessibilityState={{ busy }}
+                onPress={() => {
+                  if (action.kind === 'liturgy') {
+                    void openLiturgyFromShortcut();
+                  } else if (action.route) {
+                    router.push(action.route as never);
+                  }
+                }}
+              >
+                <View style={styles.quickIcon}>
+                  {busy ? (
+                    <ActivityIndicator size="small" color={colors.primary} />
+                  ) : (
+                    <FontAwesome5 name={action.icon as never} size={18} color={colors.primary} />
+                  )}
+                </View>
+                <Text style={styles.quickLabel} numberOfLines={2}>{action.label}</Text>
+              </TouchableOpacity>
+            );
+          })}
         </View>
+
+        {/* PRÓXIMA MISSA — logo abaixo dos atalhos: é o que o fiel mais procura ao abrir o app */}
+        {feat('next-celebration') && (
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle} accessibilityRole="header">Próxima celebração</Text>
+          {renderNextMass()}
+        </View>
+        )}
 
         {/* MISSAS POR PERTO */}
         {feat('nearby-masses') && (
@@ -1473,13 +1806,14 @@ export default function HomeScreen() {
           style={styles.nearbyBanner}
           activeOpacity={0.9}
           onPress={() => router.push('/nearby-masses' as never)}
+          accessibilityRole="button"
         >
           <View style={styles.nearbyIcon}>
             <FontAwesome5 name="map-marked-alt" size={18} color={colors.primary} />
           </View>
           <View style={{ flex: 1 }}>
             <Text style={styles.nearbyTitle}>Missas por perto</Text>
-            <Text style={styles.nearbySub} numberOfLines={1}>
+            <Text style={styles.nearbySub} numberOfLines={2}>
               Encontre missas próximas de onde você está
             </Text>
           </View>
@@ -1501,7 +1835,7 @@ export default function HomeScreen() {
             </View>
             <View style={{ flex: 1 }}>
               <Text style={styles.nearbyTitle}>Horários da semana</Text>
-              <Text style={styles.nearbySub} numberOfLines={1}>
+              <Text style={styles.nearbySub} numberOfLines={2}>
                 Avise quando uma missa ou confissão não vai acontecer
               </Text>
             </View>
@@ -1513,13 +1847,18 @@ export default function HomeScreen() {
         {overview && overview.total > 0 && !dashboardLocked && (
           <View style={styles.pendCard}>
             <View style={styles.pendHead}>
-              <Text style={styles.pendTitle}>Pendências da coordenação</Text>
+              <Text style={styles.pendTitle} accessibilityRole="header">Pendências da coordenação</Text>
               <View style={styles.pendBadge}><Text style={styles.pendBadgeText}>{overview.total}</Text></View>
             </View>
             {overview.catechesis.pendingApprovals + overview.catechesis.documentsToReview + overview.catechesis.unreadFamilyMessages + overview.catechesis.sessionsWithoutAttendance > 0 && (
-              <TouchableOpacity style={styles.pendRow} onPress={() => router.push('/catechesis' as never)}>
+              <TouchableOpacity
+                style={styles.pendRow}
+                onPress={() => router.push('/catechesis' as never)}
+                accessibilityRole="button"
+              >
+                <FontAwesome5 name="book-open" size={13} color={colors.primary} />
                 <Text style={styles.pendRowText}>
-                  📖 Catequese: {[
+                  Catequese: {[
                     overview.catechesis.pendingApprovals ? `${overview.catechesis.pendingApprovals} inscrição(ões)` : '',
                     overview.catechesis.documentsToReview ? `${overview.catechesis.documentsToReview} documento(s)` : '',
                     overview.catechesis.unreadFamilyMessages ? `${overview.catechesis.unreadFamilyMessages} mensagem(ns)` : '',
@@ -1530,9 +1869,14 @@ export default function HomeScreen() {
               </TouchableOpacity>
             )}
             {overview.schedules.pendingResponses + overview.schedules.declinedToReplace + overview.swaps.pending > 0 && (
-              <TouchableOpacity style={styles.pendRow} onPress={() => router.push('/(tabs)/coordination' as never)}>
+              <TouchableOpacity
+                style={styles.pendRow}
+                onPress={() => router.push('/(tabs)/coordination' as never)}
+                accessibilityRole="button"
+              >
+                <FontAwesome5 name="clipboard-list" size={13} color={colors.primary} />
                 <Text style={styles.pendRowText}>
-                  📋 Escalas: {[
+                  Escalas: {[
                     overview.schedules.pendingResponses ? `${overview.schedules.pendingResponses} sem resposta` : '',
                     overview.schedules.declinedToReplace ? `${overview.schedules.declinedToReplace} recusa(s) a substituir` : '',
                     overview.swaps.pending ? `${overview.swaps.pending} troca(s)` : '',
@@ -1542,9 +1886,14 @@ export default function HomeScreen() {
               </TouchableOpacity>
             )}
             {overview.pastorals.joinRequests + (overview.canModeratePrayers === false ? 0 : overview.prayers.pendingModeration) > 0 && (
-              <TouchableOpacity style={styles.pendRow} onPress={() => router.push('/(tabs)/pastorals' as never)}>
+              <TouchableOpacity
+                style={styles.pendRow}
+                onPress={() => router.push('/(tabs)/pastorals' as never)}
+                accessibilityRole="button"
+              >
+                <FontAwesome5 name="users" size={13} color={colors.primary} />
                 <Text style={styles.pendRowText}>
-                  🙋 Comunidade: {[
+                  Comunidade: {[
                     overview.pastorals.joinRequests ? `${overview.pastorals.joinRequests} pedido(s) para entrar em pastoral (aprovar na web)` : '',
                     overview.canModeratePrayers !== false && overview.prayers.pendingModeration ? `${overview.prayers.pendingModeration} oração(ões) para moderar (web)` : '',
                   ].filter(Boolean).join(' · ')}
@@ -1561,14 +1910,15 @@ export default function HomeScreen() {
           style={styles.nearbyBanner}
           activeOpacity={0.9}
           onPress={() => router.push('/tithe' as never)}
+          accessibilityRole="button"
         >
           <View style={styles.nearbyIcon}>
             <FontAwesome5 name="hand-holding-heart" size={18} color={colors.primary} />
           </View>
           <View style={{ flex: 1 }}>
             <Text style={styles.nearbyTitle}>Dízimo e ofertas</Text>
-            <Text style={styles.nearbySub} numberOfLines={1}>
-              Contribua pelo Pix da paróquia direto do app
+            <Text style={styles.nearbySub} numberOfLines={2}>
+              Contribua com a sua paróquia
             </Text>
           </View>
           <FontAwesome5 name="chevron-right" size={14} color={colors.textTertiary} />
@@ -1581,13 +1931,14 @@ export default function HomeScreen() {
           style={styles.nearbyBanner}
           activeOpacity={0.9}
           onPress={() => router.push('/prayer-requests' as never)}
+          accessibilityRole="button"
         >
           <View style={styles.nearbyIcon}>
             <FontAwesome5 name="praying-hands" size={18} color={colors.primary} />
           </View>
           <View style={{ flex: 1 }}>
             <Text style={styles.nearbyTitle}>Mural de oração</Text>
-            <Text style={styles.nearbySub} numberOfLines={1}>
+            <Text style={styles.nearbySub} numberOfLines={2}>
               Reze pelas intenções da comunidade e faça seu pedido
             </Text>
           </View>
@@ -1601,6 +1952,7 @@ export default function HomeScreen() {
             style={styles.nearbyBanner}
             activeOpacity={0.9}
             onPress={() => router.push('/catechesis' as never)}
+            accessibilityRole="button"
           >
             <View style={styles.nearbyIcon}>
               <FontAwesome5 name="book-open" size={18} color={colors.primary} />
@@ -1613,7 +1965,7 @@ export default function HomeScreen() {
                   {consentPendingCount > 1 ? ` (${consentPendingCount})` : ''} — toque para responder
                 </Text>
               ) : (
-                <Text style={styles.nearbySub} numberOfLines={1}>
+                <Text style={styles.nearbySub} numberOfLines={2}>
                   {catechesisClassCount > 0
                     ? 'Turmas, encontros, chamada e acompanhamento da família'
                     : 'Inscrições e acompanhamento da família'}
@@ -1624,21 +1976,18 @@ export default function HomeScreen() {
           </TouchableOpacity>
         )}
 
-        {/* PRÓXIMA MISSA */}
-        {feat('next-celebration') && (
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Próxima celebração</Text>
-          {renderNextMass()}
-        </View>
-        )}
-
         {/* PALAVRA PASTORAL */}
         {feat('pastoral-word') && !clergyLocked && (
         <View style={styles.section}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-            <Text style={styles.sectionTitle}>📜 Palavra Pastoral</Text>
-            <TouchableOpacity onPress={() => router.push('/clergy-messages' as never)} hitSlop={8}>
-              <Text style={{ color: colors.primary, fontWeight: '700', fontSize: 13 }}>Ver histórico ›</Text>
+          <View style={styles.sectionHeaderRow}>
+            <Text style={styles.sectionTitle} accessibilityRole="header">Palavra Pastoral</Text>
+            <TouchableOpacity
+              onPress={() => router.push('/clergy-messages' as never)}
+              hitSlop={SECTION_LINK_HIT_SLOP}
+              accessibilityRole="button"
+              accessibilityLabel="Ver histórico da Palavra Pastoral"
+            >
+              <Text style={styles.sectionLink}>Ver histórico</Text>
             </TouchableOpacity>
           </View>
           <View style={styles.sectionCard}>{renderClergyMessages()}</View>
@@ -1649,8 +1998,13 @@ export default function HomeScreen() {
         {feat('upcoming-events') && !eventsLocked && (
         <View style={styles.section}>
           <View style={styles.sectionHeaderRow}>
-            <Text style={styles.sectionTitle}>Próximos eventos</Text>
-            <TouchableOpacity onPress={() => router.push('/(tabs)/calendar' as never)}>
+            <Text style={styles.sectionTitle} accessibilityRole="header">Próximos eventos</Text>
+            <TouchableOpacity
+              onPress={() => router.push('/(tabs)/calendar' as never)}
+              hitSlop={SECTION_LINK_HIT_SLOP}
+              accessibilityRole="button"
+              accessibilityLabel="Ver todos os eventos no calendário"
+            >
               <Text style={styles.sectionLink}>Ver todos</Text>
             </TouchableOpacity>
           </View>
@@ -1662,17 +2016,22 @@ export default function HomeScreen() {
         {feat('mass-schedules') && (
         <View style={styles.section}>
           <View style={styles.sectionHeaderRow}>
-            <Text style={styles.sectionTitle}>
-              {confessionSchedules.length > 0
-                ? massSchedules.length > 0
-                  ? 'Missas e confissões'
-                  : 'Confissões'
-                : 'Missas fixas'}
+            <Text style={styles.sectionTitle} accessibilityRole="header">
+              {fixedSectionTitle}
             </Text>
             {visibleFixedSchedules.length > 0 ? (
-              <TouchableOpacity onPress={handleToggleAllMassSchedules}>
+              <TouchableOpacity
+                onPress={handleToggleAllMassSchedules}
+                hitSlop={SECTION_LINK_HIT_SLOP}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  allMassSchedulesFavorited
+                    ? 'Remover todos os horários desta aba dos favoritos'
+                    : 'Favoritar todos os horários desta aba'
+                }
+              >
                 <Text style={styles.sectionLink}>
-                  {allMassSchedulesFavorited ? 'Remover todas' : '★ Favoritar todas'}
+                  {allMassSchedulesFavorited ? 'Remover todas' : 'Favoritar todas'}
                 </Text>
               </TouchableOpacity>
             ) : null}
@@ -1684,7 +2043,7 @@ export default function HomeScreen() {
         {/* LITURGIA DO DIA */}
         {feat('liturgy') && (
         <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Liturgia do dia</Text>
+          <Text style={styles.sectionTitle} accessibilityRole="header">Liturgia do dia</Text>
           <View style={styles.sectionCard}>{renderLiturgy()}</View>
         </View>
         )}
@@ -1738,20 +2097,32 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginTop: 1,
     },
     heroSub: {
-      fontSize: 13,
-      color: 'rgba(255,255,255,0.8)',
+      fontSize: 13.5,
+      color: 'rgba(255,255,255,0.85)',
       marginTop: 3,
-      textTransform: 'capitalize',
     },
     heroBell: {
-      width: 36,
-      height: 36,
-      borderRadius: 18,
+      width: MIN_TOUCH,
+      height: MIN_TOUCH,
+      borderRadius: MIN_TOUCH / 2,
       backgroundColor: 'rgba(255,255,255,0.18)',
       alignItems: 'center',
       justifyContent: 'center',
       marginRight: 10,
     },
+    heroBellBadge: {
+      position: 'absolute',
+      top: 2,
+      right: 0,
+      minWidth: 20,
+      minHeight: 20,
+      paddingHorizontal: 5,
+      borderRadius: 10,
+      backgroundColor: colors.errorFill,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    heroBellBadgeText: { color: colors.onFill, fontWeight: '800', fontSize: 11 },
     heroAvatar: {
       width: 52,
       height: 52,
@@ -1799,14 +2170,15 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: 'rgba(255,255,255,0.15)',
       alignSelf: 'flex-start',
       maxWidth: '100%',
-      paddingHorizontal: 12,
-      paddingVertical: 7,
+      minHeight: MIN_TOUCH,
+      paddingHorizontal: 14,
+      paddingVertical: 8,
       borderRadius: 999,
       borderWidth: 1,
       borderColor: 'rgba(255,255,255,0.25)',
     },
     heroCommunityText: {
-      fontSize: 12.5,
+      fontSize: 13.5,
       fontWeight: '700',
       color: '#fff',
       flexShrink: 1,
@@ -1822,7 +2194,11 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     quickAction: {
       flex: 1,
       alignItems: 'center',
+      paddingHorizontal: 2,
     },
+    // Fonte grande do sistema: atalhos em 2 × 2 para o rótulo caber inteiro
+    quickRowLarge: { flexWrap: 'wrap', rowGap: 12 },
+    quickActionLarge: { flex: 0, width: '50%' },
     quickIcon: {
       width: 54,
       height: 54,
@@ -1838,9 +2214,10 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 6,
     },
     quickLabel: {
-      fontSize: 11.5,
+      fontSize: 12.5,
       fontWeight: '600',
       color: colors.textSecondary,
+      textAlign: 'center',
     },
     // ===== PENDÊNCIAS DA COORDENAÇÃO (Onda 4) =====
     pendCard: {
@@ -1859,17 +2236,18 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       minWidth: 26,
       height: 26,
       borderRadius: 13,
-      backgroundColor: colors.error,
+      backgroundColor: colors.errorFill,
       alignItems: 'center',
       justifyContent: 'center',
       paddingHorizontal: 8,
     },
-    pendBadgeText: { color: '#fff', fontWeight: '800', fontSize: 12.5 },
+    pendBadgeText: { color: colors.onFill, fontWeight: '800', fontSize: 12.5 },
     pendRow: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
       gap: 8,
+      minHeight: 44,
       paddingVertical: 6,
       borderTopWidth: StyleSheet.hairlineWidth,
       borderTopColor: colors.border,
@@ -1903,7 +2281,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       justifyContent: 'center',
     },
     nearbyTitle: { fontSize: 15.5, fontWeight: '800', color: colors.text },
-    nearbySub: { fontSize: 12.5, color: colors.textSecondary, marginTop: 2 },
+    nearbySub: { fontSize: 13.5, color: colors.textSecondary, marginTop: 2 },
     // ===== SEÇÕES =====
     section: {
       paddingHorizontal: 16,
@@ -1921,7 +2299,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 10,
     },
     sectionLink: {
-      fontSize: 13,
+      fontSize: 14,
       fontWeight: '700',
       color: colors.primary,
       marginBottom: 10,
@@ -1943,8 +2321,10 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderLeftColor: colors.primary,
     },
     nextMassDateBox: {
-      width: 58,
-      height: 62,
+      minWidth: 58,
+      minHeight: 62,
+      paddingHorizontal: 4,
+      paddingVertical: 4,
       borderRadius: 12,
       backgroundColor: colors.primary,
       alignItems: 'center',
@@ -1953,13 +2333,13 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     nextMassDay: {
       fontSize: 24,
       fontWeight: '800',
-      color: '#fff',
+      color: colors.onPrimary,
       lineHeight: 26,
     },
     nextMassMonth: {
       fontSize: 11,
       fontWeight: '700',
-      color: 'rgba(255,255,255,0.9)',
+      color: colors.onPrimary,
     },
     nextMassInfo: {
       flex: 1,
@@ -2064,7 +2444,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     clergyLabelText: {
       fontSize: 11,
       fontWeight: '800',
-      color: '#fff',
+      color: colors.onPrimary,
     },
     clergyTitle: {
       fontSize: 15,
@@ -2100,7 +2480,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       gap: 6,
       marginTop: 8,
       alignSelf: 'flex-start',
-      paddingHorizontal: 10,
+      minHeight: 44,
+      paddingHorizontal: 12,
       paddingVertical: 6,
       borderRadius: 8,
       borderWidth: 1,
@@ -2113,13 +2494,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     clergyEmpty: {
       fontSize: 13,
-      color: colors.textTertiary,
-    },
-    clergyCacheNote: {
-      fontSize: 11,
-      color: colors.textTertiary,
-      fontStyle: 'italic',
-      marginBottom: 6,
+      color: colors.textSecondary,
     },
     massCard: {
       marginTop: 5,
@@ -2153,7 +2528,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderColor: colors.primary,
     },
     massTimeBlock: {
-      width: 62,
+      minWidth: 62,
+      paddingHorizontal: 4,
       paddingVertical: 8,
       borderRadius: 10,
       alignItems: 'center',
@@ -2174,7 +2550,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     massItemInfo: { flex: 1 },
     massItemTitle: { fontSize: 14.5, fontWeight: '600', color: colors.text },
-    massItemDay: { fontSize: 12.5, color: colors.textTertiary, marginTop: 2 },
+    massItemDay: { fontSize: 12.5, color: colors.textSecondary, marginTop: 2 },
     massSuspendedLine: { fontSize: 12.5, color: colors.error, marginTop: 3, fontWeight: '600' },
     massSuspendedBadge: {
       alignSelf: 'flex-start',
@@ -2224,21 +2600,23 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: colors.success },
     liveBadgeText: { fontSize: 12.5, fontWeight: '800', color: colors.success },
-    fixedTabs: { flexDirection: 'row', gap: 8, marginBottom: 10 },
+    fixedTabs: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 10 },
     fixedTab: {
       flexDirection: 'row',
       alignItems: 'center',
       gap: 6,
+      // 36 pt visíveis + hitSlop = alvo de 44 pt
+      minHeight: 36,
       paddingHorizontal: 14,
       paddingVertical: 7,
       borderRadius: 999,
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
     },
     fixedTabActive: { backgroundColor: colors.primary, borderColor: colors.primary },
     fixedTabDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: colors.success },
     fixedTabText: { fontSize: 13.5, fontWeight: '700', color: colors.textSecondary },
-    fixedTabTextActive: { color: '#fff' },
+    fixedTabTextActive: { color: colors.onPrimary },
     massScheduleItem: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -2268,25 +2646,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       color: colors.textTertiary,
       marginTop: 4,
     },
-    massScheduleSpecial: {
-      fontSize: 12,
-      color: colors.textSecondary,
-      marginTop: 4,
-    },
     massScheduleFavoriteButton: {
       padding: 6,
-    },
-    typeBadge: {
-      alignSelf: 'flex-start',
-      paddingHorizontal: 10,
-      paddingVertical: 4,
-      borderRadius: 12,
-      marginTop: 8,
-    },
-    typeBadgeText: {
-      color: '#FFFFFF',
-      fontSize: 12,
-      fontWeight: '600',
     },
     errorText: {
       fontSize: 14,
@@ -2296,7 +2657,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     infoText: {
       fontSize: 16,
-      color: colors.textTertiary,
+      color: colors.textSecondary,
       textAlign: 'center',
       paddingVertical: 10,
     },
@@ -2483,8 +2844,10 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       gap: 12,
     },
     upcomingDateBlock: {
-      width: 50,
-      height: 52,
+      minWidth: 50,
+      minHeight: 52,
+      paddingHorizontal: 4,
+      paddingVertical: 4,
       borderRadius: 12,
       alignItems: 'center',
       justifyContent: 'center',
@@ -2517,7 +2880,6 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 999,
     },
     upcomingTypePillText: {
-      color: '#FFFFFF',
       fontSize: 10,
       fontWeight: '700',
     },

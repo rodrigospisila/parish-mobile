@@ -1,3 +1,4 @@
+import { format } from 'date-fns';
 import api, { USE_MOCK, getErrorMessage } from '../config/api';
 
 /** Conflito global de escala (409 GLOBAL_CONFLICT): erro enriquecido para a UI
@@ -51,6 +52,12 @@ export interface CoordinatorScheduleSummary {
   scheduleId: string;
   title: string;
   date: string;
+  /** HH:MM da escala sem evento (agenda fixa/avulsa) */
+  startTime?: string | null;
+  /** Sem evento: `date` é só o dia (a API antiga não manda) */
+  isStandalone?: boolean | null;
+  /** Situação da escala (a API antiga não manda) */
+  status?: ScheduleStatus | null;
   event: {
     id: string;
     title: string;
@@ -129,12 +136,18 @@ export interface CoordinatorScheduleDetail {
   title: string;
   description?: string;
   date: string;
+  /** HH:MM da escala sem evento (agenda fixa/avulsa) */
+  startTime?: string | null;
+  /** Sem evento: `date` é só o dia */
+  isStandalone?: boolean | null;
   status: 'OPEN' | 'CLOSED' | 'COMPLETED' | 'CANCELLED';
   event: {
     id: string;
     title: string;
     type: string;
     location?: string;
+    /** Comunidade do evento ou, sem evento, da própria escala */
+    community?: { id: string; name: string } | null;
     eventPastorals: CoordinatorSchedulePastoral[];
   };
   /** Pastorais da PRÓPRIA escala (fonte das vagas e da regra de casais) */
@@ -258,6 +271,9 @@ const mapOverviewItem = (item: any): CoordinatorScheduleSummary => {
     scheduleId: item.scheduleId,
     title: item.title,
     date: item.date,
+    startTime: item.startTime ?? null,
+    isStandalone: item.isStandalone ?? null,
+    status: item.status ?? null,
     event: {
       id: event.id || '',
       title: event.title || item.title || '',
@@ -289,6 +305,10 @@ const mapOverviewItem = (item: any): CoordinatorScheduleSummary => {
   };
 };
 
+// Leituras (painel, detalhe, candidatos) relançam o erro ORIGINAL: a tela
+// escolhe o texto pelo tipo de falha (sem internet × servidor), reconhece o 404
+// ("Escala não encontrada") e o 403 do plano — e nunca mostra error.message.
+
 export const getCoordinatorScheduleOverview = async (
   params: CoordinatorOverviewParams = {},
 ): Promise<CoordinatorScheduleSummary[]> => {
@@ -296,12 +316,8 @@ export const getCoordinatorScheduleOverview = async (
     return [];
   }
 
-  try {
-    const response = await api.get('/schedules/coordinator-overview', { params });
-    return (response.data || []).map(mapOverviewItem);
-  } catch (error) {
-    throw new Error(getErrorMessage(error));
-  }
+  const response = await api.get('/schedules/coordinator-overview', { params });
+  return (response.data || []).map(mapOverviewItem);
 };
 
 export const getCoordinatorScheduleDetail = async (
@@ -311,12 +327,8 @@ export const getCoordinatorScheduleDetail = async (
     throw new Error('Detalhe da escala indisponível em modo mock');
   }
 
-  try {
-    const response = await api.get(`/schedules/${scheduleId}`);
-    return response.data;
-  } catch (error) {
-    throw new Error(getErrorMessage(error));
-  }
+  const response = await api.get(`/schedules/${scheduleId}`);
+  return response.data;
 };
 
 export const getScheduleCandidates = async (
@@ -339,12 +351,8 @@ export const getScheduleCandidates = async (
     };
   }
 
-  try {
-    const response = await api.get(`/schedules/${scheduleId}/candidates`);
-    return response.data;
-  } catch (error) {
-    throw new Error(getErrorMessage(error));
-  }
+  const response = await api.get(`/schedules/${scheduleId}/candidates`);
+  return response.data;
 };
 
 export const replaceCoordinatorAssignment = async (
@@ -365,6 +373,22 @@ export const replaceCoordinatorAssignment = async (
   } catch (error) {
     const conflictError = toGlobalConflictError(error);
     if (conflictError) throw conflictError;
+    throw new Error(getErrorMessage(error));
+  }
+};
+
+/**
+ * Coordenação confirma em nome do membro (ele não respondeu pelo app). O
+ * check-in exige atribuição confirmada: "Marcar presença" chama esta e depois o check-in.
+ */
+export const confirmCoordinatorAssignment = async (assignmentId: string): Promise<void> => {
+  if (USE_MOCK) {
+    return;
+  }
+
+  try {
+    await api.patch(`/schedules/assignments/${assignmentId}/confirm`);
+  } catch (error) {
     throw new Error(getErrorMessage(error));
   }
 };
@@ -546,11 +570,19 @@ export interface FixedPendingItem {
   pastorals: { id: string; name: string; requiredPeople?: number }[];
 }
 
+/**
+ * Período 'yyyy-MM-dd' de hoje (dia LOCAL) até hoje + `days`. Com toISOString
+ * o dia sai em UTC: das 21h às 23h59 de Brasília "hoje" já seria amanhã.
+ */
+const fixedPendingRange = (days: number) => ({
+  from: format(new Date(), 'yyyy-MM-dd'),
+  to: format(new Date(Date.now() + days * 24 * 60 * 60 * 1000), 'yyyy-MM-dd'),
+});
+
 /** Horarios fixos dos proximos `days` dias que ainda nao receberam escala. */
 export async function getFixedSchedulePending(days = 30): Promise<FixedPendingItem[]> {
   if (USE_MOCK) return [];
-  const from = new Date().toISOString().slice(0, 10);
-  const to = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const { from, to } = fixedPendingRange(days);
   try {
     const { data } = await api.get('/mass-schedules/pending', { params: { from, to } });
     return data ?? [];
@@ -564,8 +596,7 @@ export async function generateAllFixedPending(
   days = 30,
   pastoralIds?: string[],
 ): Promise<{ created: number; failed: number }> {
-  const from = new Date().toISOString().slice(0, 10);
-  const to = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const { from, to } = fixedPendingRange(days);
   try {
     const { data } = await api.post('/mass-schedules/generate-pending', {
       from,

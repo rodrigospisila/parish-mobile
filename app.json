@@ -20,7 +20,12 @@
         "usesNonExemptEncryption": false
       },
       "infoPlist": {
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "CFBundleDevelopmentRegion": "pt-BR",
+        "CFBundleLocalizations": [
+          "pt-BR"
+        ],
+        "CFBundleAllowMixedLocalizations": true
       }
     },
     "android": {
@@ -57,13 +62,16 @@
       [
         "expo-calendar",
         {
-          "calendarPermission": "O app precisa acessar seu calendário para adicionar os eventos da paróquia."
+          "calendarPermission": "O Parish usa seu calendário para adicionar os eventos da paróquia à sua agenda.",
+          "remindersPermission": "O Parish não cria nem lê lembretes; o acesso só é pedido pelo sistema junto com o do calendário."
         }
       ],
       [
         "expo-location",
         {
-          "locationWhenInUsePermission": "O app usa sua localização para encontrar as missas mais próximas de você."
+          "locationWhenInUsePermission": "O Parish usa sua localização para mostrar as igrejas e as missas mais próximas de você.",
+          "locationAlwaysAndWhenInUsePermission": "O Parish usa sua localização para mostrar as igrejas e as missas mais próximas de você.",
+          "locationAlwaysPermission": "O Parish usa sua localização para mostrar as igrejas e as missas mais próximas de você."
         }
       ],
       "expo-secure-store",
@@ -71,6 +79,14 @@
         "expo-local-authentication",
         {
           "faceIDPermission": "O Parish usa o Face ID para você entrar sem digitar a senha."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "O Parish usa suas fotos para você escolher a foto do perfil e enviar documentos da catequese, como a certidão de batismo.",
+          "cameraPermission": "O Parish usa a câmera para tirar a foto do perfil e fotografar documentos da catequese.",
+          "microphonePermission": "O Parish não grava áudio; o acesso só é pedido pelo sistema se você gravar um vídeo pela câmera."
         }
       ]
     ],

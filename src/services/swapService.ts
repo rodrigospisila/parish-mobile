@@ -9,6 +9,8 @@ export type SwapStatus = 'PENDING' | 'ACCEPTED' | 'REJECTED' | 'CANCELLED' | 'EX
 export interface SwapRequest {
   id: string;
   status: SwapStatus;
+  /** Atribuição (escala da pessoa) que o pedido quer repassar */
+  assignmentId?: string;
   message?: string | null;
   createdAt: string;
   requesterName?: string | null;
@@ -18,7 +20,16 @@ export interface SwapRequest {
   assignment?: {
     role: string;
     communityPastoralId?: string | null;
-    schedule?: { id: string; title: string; date: string } | null;
+    schedule?: {
+      id: string;
+      title: string;
+      date: string;
+      /** HH:MM da escala sem evento (agenda fixa/avulsa) */
+      startTime?: string | null;
+      endTime?: string | null;
+      /** null = escala sem evento (`date` é só o dia) */
+      event?: { communityId?: string | null } | null;
+    } | null;
   } | null;
 }
 

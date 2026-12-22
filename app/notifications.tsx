@@ -1,19 +1,20 @@
 import React, { useCallback, useState } from 'react';
-import {
-  View,
-  Text,
-  StyleSheet,
-  ScrollView,
-  TouchableOpacity,
-  ActivityIndicator,
-  RefreshControl,
-} from 'react-native';
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, RefreshControl } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Stack, useRouter } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { FontAwesome5 } from '@expo/vector-icons';
 import { useColors } from '../src/context/ThemeContext';
+import { useAuth } from '../src/context/AuthContext';
 import { AppNotification, getMyNotifications } from '../src/services/catechesisService';
+import { getNoticesLastSeenAt, markNoticesSeen } from '../src/services/notificationService';
+import { TITHE_HIDDEN } from '../src/config/storeRules';
+import { canCoordinateSchedules } from '../src/utils/pastoralCoordination';
+import { isTitheNotification, resolveNotificationRoute, withTapMark } from '../src/utils/notificationRoute';
+import { Chip, EmptyState, ErrorState, LoadingState, Notice, ScreenHeader } from '../src/components/ui';
+
+/** Item da central: o servidor novo manda também a carga do push (`data`) */
+type NoticeItem = AppNotification & { data?: Record<string, unknown> | null };
 
 // Valores REAIS do enum NotificationType do backend
 const TYPE_META: Record<string, { label: string; icon: string }> = {
@@ -24,6 +25,7 @@ const TYPE_META: Record<string, { label: string; icon: string }> = {
   ASSIGNMENT_REPLACED: { label: 'Escala', icon: 'clipboard-list' },
   SCHEDULE_CANCELLED: { label: 'Escala', icon: 'clipboard-list' },
   TEAM_BROADCAST: { label: 'Pastoral', icon: 'users' },
+  PASTORAL_JOIN_REQUEST: { label: 'Pastoral', icon: 'users' },
   EVENT_REMINDER: { label: 'Evento', icon: 'calendar-alt' },
   URGENT_NOTICE: { label: 'Aviso urgente', icon: 'bullhorn' },
   NEWS: { label: 'Notícia', icon: 'newspaper' },
@@ -31,7 +33,11 @@ const TYPE_META: Record<string, { label: string; icon: string }> = {
   PRAYER_REQUEST: { label: 'Oração', icon: 'praying-hands' },
   MASS_INTENTION_CONFIRMED: { label: 'Intenção de missa', icon: 'church' },
   DAILY_LITURGY: { label: 'Liturgia', icon: 'book-open' },
+  TITHE: { label: 'Dízimo', icon: 'hand-holding-heart' },
 };
+
+/** Alerta de novo acesso à conta (`data.kind` security-new-device) */
+const SECURITY_META = { label: 'Segurança', icon: 'shield-alt' };
 
 // O endpoint aceita UM type; os grupos são filtrados aqui a partir de 'Todos'
 const FILTERS: Array<{ key: string | null; label: string; types?: string[] }> = [
@@ -50,56 +56,172 @@ export default function NotificationsScreen() {
   const router = useRouter();
   const colors = useColors();
   const styles = createStyles(colors);
+  const { user } = useAuth();
+  const canCoordinate = canCoordinateSchedules(user);
 
-  const [items, setItems] = useState<AppNotification[]>([]);
+  const [items, setItems] = useState<NoticeItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [error, setError] = useState<unknown>(null);
   const [filter, setFilter] = useState<string | null>(null);
+  // Última abertura ANTES desta visita: o que chegou depois aparece como "Novo"
+  const [lastSeenAt, setLastSeenAt] = useState(0);
 
   const load = useCallback(async (refresh = false) => {
     if (refresh) setIsRefreshing(true);
     try {
-      const list = await getMyNotifications();
+      const list = (await getMyNotifications()) as NoticeItem[];
       setItems(list);
-    } catch (error) {
-      console.error('Erro ao carregar avisos:', error);
+      setError(null);
+      void markNoticesSeen();
+    } catch (loadError) {
+      // Falha nunca vira "nenhum aviso": a tela mostra o erro com "Tentar de novo"
+      setError(loadError);
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
     }
   }, []);
 
+  const retry = () => {
+    if (!isRefreshing) void load(true);
+  };
+
+  // No iOS o dízimo fica escondido (TITHE_HIDDEN): os avisos dele também
+  const allowed = TITHE_HIDDEN ? items.filter((notice) => !isTitheNotification(notice.data, notice.type)) : items;
   const activeTypes = FILTERS.find((option) => option.key === filter)?.types;
-  const visible = activeTypes ? items.filter((notice) => activeTypes.includes(notice.type)) : items;
+  const visible = activeTypes ? allowed.filter((notice) => activeTypes.includes(notice.type)) : allowed;
 
   useFocusEffect(
     useCallback(() => {
-      void load();
+      let active = true;
+      void (async () => {
+        const seen = await getNoticesLastSeenAt();
+        if (active) setLastSeenAt(seen);
+        await load();
+      })();
+      return () => {
+        active = false;
+      };
     }, [load]),
   );
+
+  /** Tela do aviso (escala, catequese, Palavra Pastoral…); null = só para ler aqui */
+  const targetOf = (notice: NoticeItem) => {
+    const target = resolveNotificationRoute(
+      { type: notice.type, ...(notice.data ?? {}) },
+      { title: notice.title, canCoordinate },
+    );
+    return target && target !== '/notifications' ? target : null;
+  };
+
+  const renderNotice = (notice: NoticeItem) => {
+    // O alerta de novo acesso vai como URGENT_NOTICE: "Aviso urgente" assustava a cada login
+    const meta =
+      notice.data?.kind === 'security-new-device'
+        ? SECURITY_META
+        : (TYPE_META[notice.type ?? ''] ?? { label: 'Aviso', icon: 'bell' });
+    const isNew = lastSeenAt > 0 && new Date(notice.createdAt).getTime() > lastSeenAt;
+    const target = targetOf(notice);
+    const content = (
+      <>
+        <View style={styles.cardTop}>
+          <View style={styles.cardIcon}>
+            <FontAwesome5 name={meta.icon as never} size={13} color={colors.primary} />
+          </View>
+          <Text style={styles.cardTitle}>{notice.title}</Text>
+          {isNew ? <Text style={styles.newBadge}>Novo</Text> : null}
+          <Text style={styles.cardDate}>
+            {new Date(notice.createdAt).toLocaleDateString('pt-BR', {
+              day: '2-digit',
+              month: '2-digit',
+            })}
+          </Text>
+        </View>
+        <Text style={styles.cardBody}>{notice.body}</Text>
+        <View style={styles.cardBottom}>
+          <Text style={styles.cardKind}>{meta.label}</Text>
+          {target ? <FontAwesome5 name="chevron-right" size={12} color={colors.textTertiary} /> : null}
+        </View>
+      </>
+    );
+
+    if (!target) {
+      return (
+        <View key={notice.id} style={styles.card} accessible>
+          {content}
+        </View>
+      );
+    }
+    return (
+      <TouchableOpacity
+        key={notice.id}
+        style={styles.card}
+        activeOpacity={0.75}
+        onPress={() => router.push(withTapMark(target, `${notice.id}-${Date.now()}`))}
+        accessibilityRole="button"
+        accessibilityHint="Abre a tela deste aviso"
+      >
+        {content}
+      </TouchableOpacity>
+    );
+  };
+
+  const renderList = () => {
+    if (isLoading && items.length === 0) return <LoadingState label="Carregando os avisos…" compact />;
+    if (error && items.length === 0) {
+      return (
+        <ErrorState
+          compact
+          error={error}
+          title="Não foi possível carregar os avisos"
+          message="Verifique sua internet e tente de novo."
+          onRetry={retry}
+          retrying={isRefreshing}
+        />
+      );
+    }
+    return (
+      <>
+        {error ? (
+          <Notice
+            tone="warning"
+            message="Não foi possível atualizar os avisos. Mostrando os que já estavam na tela."
+            actionLabel="Tentar de novo"
+            onAction={retry}
+          />
+        ) : null}
+        {visible.length === 0 ? (
+          <EmptyState
+            compact
+            icon="bell-slash"
+            title={filter ? 'Nenhum aviso deste tipo' : 'Nenhum aviso por aqui ainda'}
+            message={
+              filter
+                ? 'Escolha "Todos" para ver os outros avisos.'
+                : 'Quando a paróquia, a catequese ou a sua escala mandarem um aviso, ele aparece aqui.'
+            }
+          />
+        ) : (
+          visible.map(renderNotice)
+        )}
+      </>
+    );
+  };
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
       <Stack.Screen options={{ headerShown: false }} />
-      <View style={styles.header}>
-        <TouchableOpacity accessibilityRole="button" accessibilityLabel="Voltar" style={styles.headerBtn} onPress={() => router.back()} hitSlop={10}>
-          <FontAwesome5 name="arrow-left" size={17} color={colors.text} />
-        </TouchableOpacity>
-        <Text style={styles.headerTitle}>🔔 Avisos</Text>
-        <View style={styles.headerBtn} />
-      </View>
+      <ScreenHeader title="Avisos" style={styles.header} />
 
       <View style={styles.filterRow}>
         {FILTERS.map((option) => (
-          <TouchableOpacity
+          <Chip
             key={option.label}
-            style={[styles.filterChip, filter === option.key && styles.filterChipOn]}
+            label={option.label}
+            selected={filter === option.key}
             onPress={() => setFilter(option.key)}
-          >
-            <Text style={[styles.filterChipText, filter === option.key && styles.filterChipTextOn]}>
-              {option.label}
-            </Text>
-          </TouchableOpacity>
+          />
         ))}
       </View>
 
@@ -108,38 +230,7 @@ export default function NotificationsScreen() {
         refreshControl={<RefreshControl refreshing={isRefreshing} onRefresh={() => load(true)} />}
         showsVerticalScrollIndicator={false}
       >
-        {isLoading ? (
-          <ActivityIndicator size="large" color={colors.primary} style={{ marginTop: 40 }} />
-        ) : visible.length === 0 ? (
-          <View style={styles.empty}>
-            <FontAwesome5 name="bell-slash" size={26} color={colors.textTertiary} />
-            <Text style={styles.emptyText}>
-              {filter ? 'Nenhum aviso deste tipo.' : 'Nenhum aviso por aqui ainda.'}
-            </Text>
-          </View>
-        ) : (
-          visible.map((notice) => {
-            const meta = TYPE_META[notice.type ?? ''] ?? { label: 'Aviso', icon: 'bell' };
-            return (
-              <View key={notice.id} style={styles.card}>
-                <View style={styles.cardTop}>
-                  <View style={styles.cardIcon}>
-                    <FontAwesome5 name={meta.icon as never} size={13} color={colors.primary} />
-                  </View>
-                  <Text style={styles.cardTitle}>{notice.title}</Text>
-                  <Text style={styles.cardDate}>
-                    {new Date(notice.createdAt).toLocaleDateString('pt-BR', {
-                      day: '2-digit',
-                      month: '2-digit',
-                    })}
-                  </Text>
-                </View>
-                <Text style={styles.cardBody}>{notice.body}</Text>
-                <Text style={styles.cardKind}>{meta.label}</Text>
-              </View>
-            );
-          })
-        )}
+        {renderList()}
       </ScrollView>
     </SafeAreaView>
   );
@@ -148,37 +239,16 @@ export default function NotificationsScreen() {
 const createStyles = (colors: ReturnType<typeof useColors>) =>
   StyleSheet.create({
     safe: { flex: 1, backgroundColor: colors.background },
-    header: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      paddingHorizontal: 12,
-      paddingVertical: 10,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: colors.border,
-      backgroundColor: colors.surface,
-    },
-    headerBtn: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
-    headerTitle: { fontSize: 17, fontWeight: '800', color: colors.text },
+    header: { backgroundColor: colors.surface },
+    // Quebra a linha com fonte grande em tela estreita (os chips não saem da tela)
     filterRow: {
       flexDirection: 'row',
+      flexWrap: 'wrap',
       gap: 8,
       paddingHorizontal: 16,
       paddingVertical: 10,
     },
-    filterChip: {
-      borderWidth: 1,
-      borderColor: colors.border,
-      borderRadius: 999,
-      paddingHorizontal: 12,
-      paddingVertical: 6,
-    },
-    filterChipOn: { borderColor: colors.primary, backgroundColor: colors.primary + '18' },
-    filterChipText: { fontSize: 12.5, color: colors.textSecondary, fontWeight: '600' },
-    filterChipTextOn: { color: colors.primary },
     scroll: { padding: 16, paddingTop: 4, paddingBottom: 40, gap: 10 },
-    empty: { alignItems: 'center', gap: 12, marginTop: 48, paddingHorizontal: 24 },
-    emptyText: { fontSize: 14, color: colors.textSecondary, textAlign: 'center' },
     card: {
       backgroundColor: colors.card,
       borderRadius: 14,
@@ -196,8 +266,19 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       alignItems: 'center',
       justifyContent: 'center',
     },
-    cardTitle: { flex: 1, fontSize: 14.5, fontWeight: '700', color: colors.text },
-    cardDate: { fontSize: 12, color: colors.textTertiary, fontWeight: '600' },
-    cardBody: { fontSize: 13.5, color: colors.text, lineHeight: 20 },
-    cardKind: { fontSize: 11.5, color: colors.textTertiary, fontWeight: '600' },
+    cardTitle: { flex: 1, fontSize: 15, fontWeight: '700', color: colors.text },
+    newBadge: {
+      fontSize: 11,
+      fontWeight: '800',
+      color: colors.onPrimary,
+      backgroundColor: colors.primary,
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: 8,
+      overflow: 'hidden',
+    },
+    cardDate: { fontSize: 13, color: colors.textSecondary, fontWeight: '600' },
+    cardBody: { fontSize: 15, color: colors.text, lineHeight: 21 },
+    cardBottom: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+    cardKind: { fontSize: 13, color: colors.textSecondary, fontWeight: '600' },
   });

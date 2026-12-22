@@ -3,6 +3,8 @@
  * Correspondem aos modelos do backend NestJS/Prisma
  */
 
+import { Colors } from '../constants/Colors';
+
 // ============================================
 // ENUMS
 // ============================================
@@ -549,20 +551,47 @@ export const eventTypeLabels: Record<EventType, string> = {
   OTHER: 'Outro',
 };
 
-/**
- * Mapeia o tipo de evento para cor
- */
-export const eventTypeColors: Record<EventType, string> = {
-  MASS: '#E53935', // Vermelho
-  SACRAMENT: '#8E24AA', // Roxo
-  PASTORAL_MEETING: '#1E88E5', // Azul
-  PASTORAL_ACTIVITY: '#43A047', // Verde
-  COMMUNITY_EVENT: '#FB8C00', // Laranja
-  RETREAT: '#00ACC1', // Ciano
-  FORMATION: '#5E35B1', // Roxo escuro
-  VISITATION: '#6D4C41', // Marrom
-  OTHER: '#757575', // Cinza
+/** Plural de `eventTypeLabels` (nunca montar plural com "s": "Confissãos") */
+export const eventTypePluralLabels: Record<EventType, string> = {
+  MASS: 'Missas',
+  SACRAMENT: 'Sacramentos',
+  PASTORAL_MEETING: 'Reuniões de Pastoral',
+  PASTORAL_ACTIVITY: 'Atividades de Pastoral',
+  COMMUNITY_EVENT: 'Eventos Comunitários',
+  RETREAT: 'Retiros',
+  FORMATION: 'Formações',
+  VISITATION: 'Visitas',
+  OTHER: 'Outros',
 };
+
+/** Tipo do horário fixo (agenda fixa) em português: singular e plural */
+export const massScheduleTypeLabels: Record<MassScheduleType, string> = {
+  MASS: 'Missa',
+  WORD_CELEBRATION: 'Celebração da Palavra',
+  CONFESSION: 'Confissão',
+  ADORATION: 'Adoração',
+  ROSARY: 'Terço',
+};
+
+export const massScheduleTypePluralLabels: Record<MassScheduleType, string> = {
+  MASS: 'Missas',
+  WORD_CELEBRATION: 'Celebrações da Palavra',
+  CONFESSION: 'Confissões',
+  ADORATION: 'Adorações',
+  ROSARY: 'Terços',
+};
+
+/** "1 Missa" / "3 Missas": escolhe singular ou plural pela quantidade */
+export function countLabel(count: number, singular: string, plural: string): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+/**
+ * Mapeia o tipo de evento para cor (tema claro). Em tela, prefira
+ * `colors.eventTypes[tipo]` do tema, que tem a versão legível no modo escuro;
+ * texto sobre a cor cheia: `textOn(cor)` de constants/Colors.
+ */
+export const eventTypeColors: Record<EventType, string> = Colors.light.eventTypes;
 
 /**
  * Mapeia o role do usuário para label em português

@@ -16,7 +16,7 @@ import {
   Platform,
   Switch,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Stack, useRouter } from 'expo-router';
 import { FontAwesome5, Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
@@ -31,6 +31,8 @@ import {
 import { formatDateBR, formatDateTimeBR } from '../src/utils/dateUtils';
 import { biometricService, BiometricSupport } from '../src/services/biometricService';
 import { authService } from '../src/services/authService';
+import { authErrorMessage } from '../src/components/auth';
+import { switchColors } from '../src/components/ui';
 
 /**
  * Segurança da conta (Dízimo D4.7): verificação em duas etapas (TOTP) e
@@ -40,7 +42,8 @@ export default function SecurityScreen() {
   const router = useRouter();
   const colors = useColors();
   const { refreshUser, signOut, signOutAllDevices, user } = useAuth();
-  const styles = createStyles(colors);
+  const insets = useSafeAreaInsets();
+  const styles = createStyles(colors, insets.bottom);
 
   // ---------- estado principal ----------
   const [status, setStatus] = useState<TwoFactorStatus | null>(null);
@@ -268,7 +271,10 @@ export default function SecurityScreen() {
             try {
               await signOutAllDevices();
             } catch (error: any) {
-              Alert.alert('Erro', error?.message ?? 'Não foi possível encerrar as sessões.');
+              Alert.alert(
+                'Não foi possível sair',
+                authErrorMessage(error, 'Não foi possível encerrar as sessões. Tente de novo.'),
+              );
             } finally {
               setLoggingOutAll(false);
             }
@@ -390,13 +396,13 @@ export default function SecurityScreen() {
               <View
                 style={[
                   styles.statusIcon,
-                  { backgroundColor: twoFactorEnabled ? colors.success : colors.border },
+                  { backgroundColor: twoFactorEnabled ? colors.successFill : colors.border },
                 ]}
               >
                 <Ionicons
                   name={twoFactorEnabled ? 'shield-checkmark' : 'shield-outline'}
                   size={20}
-                  color={twoFactorEnabled ? '#fff' : colors.textSecondary}
+                  color={twoFactorEnabled ? colors.onFill : colors.textSecondary}
                 />
               </View>
               <View style={{ flex: 1 }}>
@@ -456,7 +462,7 @@ export default function SecurityScreen() {
                   disabled={!serverReady}
                   activeOpacity={0.8}
                 >
-                  <Ionicons name="shield-checkmark-outline" size={18} color={colors.textInverse} />
+                  <Ionicons name="shield-checkmark-outline" size={18} color={colors.onPrimary} />
                   <Text style={styles.primaryButtonText}>Ativar</Text>
                 </TouchableOpacity>
               )}
@@ -473,11 +479,11 @@ export default function SecurityScreen() {
         <Text style={styles.sectionTitle}>Entrar sem digitar a senha</Text>
         <View style={styles.card}>
           <View style={styles.statusRow}>
-            <View style={[styles.statusIcon, { backgroundColor: bioEnabled ? colors.success : colors.border }]}>
+            <View style={[styles.statusIcon, { backgroundColor: bioEnabled ? colors.successFill : colors.border }]}>
               <FontAwesome5
                 name={bioSupport.icon}
                 size={18}
-                color={bioEnabled ? '#fff' : colors.textSecondary}
+                color={bioEnabled ? colors.onFill : colors.textSecondary}
               />
             </View>
             <View style={{ flex: 1 }}>
@@ -489,6 +495,7 @@ export default function SecurityScreen() {
             <Switch
               value={bioEnabled}
               onValueChange={toggleBiometric}
+              {...switchColors(colors)}
               accessibilityLabel={`Entrar com ${bioSupport.label}`}
             />
           </View>
@@ -547,7 +554,7 @@ export default function SecurityScreen() {
               activeOpacity={0.8}
             >
               {bioSaving ? (
-                <ActivityIndicator color={colors.textInverse} />
+                <ActivityIndicator color={colors.onPrimary} />
               ) : (
                 <Text style={styles.primaryButtonText}>Ativar</Text>
               )}
@@ -572,7 +579,7 @@ export default function SecurityScreen() {
             onPress={() => router.push('/change-password' as never)}
             activeOpacity={0.8}
           >
-            <Ionicons name="key-outline" size={18} color={colors.textInverse} />
+            <Ionicons name="key-outline" size={18} color={colors.onPrimary} />
             <Text style={styles.primaryButtonText}>Trocar senha</Text>
           </TouchableOpacity>
         </View>
@@ -757,7 +764,7 @@ export default function SecurityScreen() {
                   activeOpacity={0.8}
                 >
                   {enabling ? (
-                    <ActivityIndicator color={colors.textInverse} />
+                    <ActivityIndicator color={colors.onPrimary} />
                   ) : (
                     <Text style={styles.primaryButtonText}>Confirmar e ativar</Text>
                   )}
@@ -943,7 +950,7 @@ export default function SecurityScreen() {
   );
 }
 
-const createStyles = (colors: ReturnType<typeof useColors>) =>
+const createStyles = (colors: ReturnType<typeof useColors>, bottomInset: number) =>
   StyleSheet.create({
     safe: { flex: 1, backgroundColor: colors.background },
     header: {
@@ -1013,7 +1020,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingVertical: 14,
       marginTop: 12,
     },
-    primaryButtonText: { color: colors.textInverse, fontSize: 15, fontWeight: '700' },
+    primaryButtonText: { color: colors.onPrimary, fontSize: 15, fontWeight: '700' },
     secondaryButton: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -1071,7 +1078,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderBottomColor: colors.border,
     },
     sheetTitle: { flex: 1, fontSize: 17, fontWeight: '800', color: colors.text },
-    sheetBody: { padding: 20, paddingBottom: 36 },
+    // Android edge-to-edge: o Modal desenha sob a barra de navegação
+    sheetBody: { padding: 20, paddingBottom: 36 + bottomInset },
 
     stepText: { fontSize: 14, color: colors.textSecondary, lineHeight: 20 },
     stepNumber: { fontWeight: '800', color: colors.text },
@@ -1106,7 +1114,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     input: {
       backgroundColor: colors.inputBackground,
       borderWidth: 1,
-      borderColor: colors.border,
+      borderColor: colors.inputBorder,
       borderRadius: 8,
       padding: 12,
       fontSize: 16,

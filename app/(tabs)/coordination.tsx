@@ -28,11 +28,17 @@ import {
   getCoordinatorScheduleOverview,
   getFixedSchedulePending,
 } from '../../src/services/coordinatorService';
-import { formatToBrazilianDate } from '../../src/utils/dateUtils';
+import {
+  scheduleDayKey,
+  scheduleStartDate,
+  scheduleTimeLabel,
+  scheduleWhenLabel,
+} from '../../src/services/scheduleService';
 import { isFinancialRole } from '../../src/services/titheService';
 import { canManageScheduleCancellations } from '../../src/services/massScheduleService';
 import { FontAwesome5 } from '@expo/vector-icons';
 import { coordinatesAnyPastoral } from '../../src/utils/pastoralCoordination';
+import { Chip, ErrorState, HIT_SLOP, MIN_TOUCH, Notice, describeLoadError } from '../../src/components/ui';
 
 type AssignmentFilter = 'all' | 'PENDING' | 'CONFIRMED' | 'DECLINED' | 'CHECKED_IN';
 type DateRange = 'next7' | 'next30' | 'next90' | 'all';
@@ -53,6 +59,17 @@ const FIXED_TYPE_LABELS: Record<string, string> = {
   ROSARY: 'Terço',
 };
 
+/** Selo de situação no cartão (escala aberta não leva selo). */
+const SCHEDULE_STATUS_BADGE: Partial<Record<string, string>> = {
+  CLOSED: 'Fechada',
+  COMPLETED: 'Concluída',
+  CANCELLED: 'Cancelada',
+};
+
+/** Local do evento; escala da agenda fixa não tem local próprio: vale a comunidade. */
+const placeOf = (schedule: CoordinatorScheduleSummary) =>
+  schedule.event.location || schedule.event.community?.name || '';
+
 const FIXED_WEEKDAYS = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'];
 
 /** Formata 'YYYY-MM-DD' sem deslocar o dia por fuso. */
@@ -61,6 +78,10 @@ const fixedDateLabel = (isoDate: string) => {
   const weekday = FIXED_WEEKDAYS[new Date(Date.UTC(year, month - 1, day)).getUTCDay()];
   return `${weekday}., ${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}`;
 };
+
+// Escala da agenda fixa grava o dia à meia-noite UTC e a hora em startTime:
+// ordenar e agrupar pelo início real (no fuso do aparelho viraria a véspera)
+const startTimeOf = (schedule: CoordinatorScheduleSummary) => scheduleStartDate(schedule)?.getTime() ?? 0;
 
 export default function CoordinationScreen() {
   const colors = useColors();
@@ -79,6 +100,8 @@ export default function CoordinationScreen() {
   const [schedules, setSchedules] = useState<CoordinatorScheduleSummary[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  // Falha ao carregar o painel: erro com "Tentar de novo" (sem zerar a lista)
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [assignmentFilter, setAssignmentFilter] = useState<AssignmentFilter>('all');
   const [dateRange, setDateRange] = useState<DateRange>('next30');
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
@@ -142,10 +165,15 @@ export default function CoordinationScreen() {
         ]);
         setSchedules(data);
         setFixedPending(pending);
+        setLoadError(null);
         trackPlan(null);
       } catch (error) {
-        if (!trackPlan(error)) console.error('Erro ao carregar painel de coordenação:', error);
-        setSchedules([]);
+        // Falha de rede/servidor não vira "Nenhuma escala encontrada": a tela
+        // mostra o erro e mantém o que já estava carregado
+        if (!trackPlan(error)) {
+          console.error('Erro ao carregar painel de coordenação:', error);
+          setLoadError(error);
+        }
       } finally {
         setIsLoading(false);
         setIsRefreshing(false);
@@ -187,7 +215,7 @@ export default function CoordinationScreen() {
               );
               await loadOverview(true);
               Alert.alert(
-                'Escalas criadas ✓',
+                'Escalas criadas',
                 result.failed > 0
                   ? `${result.created} criada(s); ${result.failed} falharam.`
                   : `${result.created} escala(s) criada(s). Agora escale os membros de cada uma.`,
@@ -218,10 +246,10 @@ export default function CoordinationScreen() {
             try {
               const created = await createScheduleFromFixed(item.massScheduleId, item.date);
               await loadOverview(true);
-              Alert.alert('Escala criada ✓', 'Deseja abrir a operação para escalar os membros?', [
+              Alert.alert('Escala criada', 'Deseja abrir a escala para escalar os membros?', [
                 { text: 'Depois', style: 'cancel' },
                 {
-                  text: 'Abrir operação',
+                  text: 'Abrir escala',
                   onPress: () => router.push(`/coordination/${created.id}` as never),
                 },
               ]);
@@ -238,7 +266,8 @@ export default function CoordinationScreen() {
 
   const summary = useMemo(
     () =>
-      schedules.reduce(
+      // Escala cancelada não conta nos indicadores (continua na lista com o selo)
+      schedules.filter((s) => s.status !== 'CANCELLED').reduce(
         (acc, s) => {
           acc.total += s.counts.total;
           acc.pending += s.counts.pending;
@@ -256,13 +285,12 @@ export default function CoordinationScreen() {
     summary.total > 0 ? Math.round((summary.checkedIn / summary.total) * 100) : 0;
 
   const sortedSchedules = useMemo(
-    () => schedules.slice().sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()),
+    () => schedules.slice().sort((a, b) => startTimeOf(a) - startTimeOf(b)),
     [schedules],
   );
 
   // ===== Calendário =====
-  const toDayKey = (value: string | Date) => {
-    const date = new Date(value);
+  const toDayKey = (date: Date) => {
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(
       date.getDate(),
     ).padStart(2, '0')}`;
@@ -271,12 +299,12 @@ export default function CoordinationScreen() {
   const schedulesByDay = useMemo(() => {
     const map = new Map<string, CoordinatorScheduleSummary[]>();
     for (const schedule of schedules) {
-      const key = toDayKey(schedule.date);
+      const key = scheduleDayKey(schedule);
       if (!map.has(key)) map.set(key, []);
       map.get(key)!.push(schedule);
     }
     for (const list of map.values()) {
-      list.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+      list.sort((a, b) => startTimeOf(a) - startTimeOf(b));
     }
     return map;
   }, [schedules]);
@@ -366,8 +394,8 @@ export default function CoordinationScreen() {
         showsVerticalScrollIndicator={false}
       >
         <View style={styles.header}>
-          <Text style={styles.eyebrow}>Painel operacional</Text>
-          <Text style={styles.title}>Coordenação de escalas</Text>
+          <Text style={styles.eyebrow}>Painel da coordenação</Text>
+          <Text style={styles.title} accessibilityRole="header">Coordenação de escalas</Text>
           <Text style={styles.subtitle}>Pendências, confirmações e presenças da sua pastoral.</Text>
         </View>
 
@@ -393,14 +421,19 @@ export default function CoordinationScreen() {
 
         {/* Modo agente do Dízimo (papéis financeiros) */}
         {isFinancial && !TITHE_HIDDEN && !isLockedFor('tithe', user?.communityId) && (
-          <TouchableOpacity style={styles.agentCard} activeOpacity={0.85} onPress={() => router.push('/tithe-agent' as never)}>
+          <TouchableOpacity
+            style={styles.agentCard}
+            activeOpacity={0.85}
+            onPress={() => router.push('/tithe-agent' as never)}
+            accessibilityRole="button"
+          >
             <View style={{ flex: 1, gap: 2 }}>
-              <Text style={styles.agentTitle}>🧾 Modo agente — registrar contribuição presencial</Text>
+              <Text style={styles.agentTitle}>Modo agente — registrar contribuição presencial</Text>
               <Text style={styles.agentHint}>
                 Envelope, dinheiro, maquininha, Pix visto no extrato, transferência ou cheque — em nome do fiel.
               </Text>
             </View>
-            <Text style={styles.agentChevron}>›</Text>
+            <FontAwesome5 name="chevron-right" size={14} color={colors.textTertiary} />
           </TouchableOpacity>
         )}
 
@@ -409,25 +442,22 @@ export default function CoordinationScreen() {
         ) : (
         <>
         {/* Alternância Lista | Calendário */}
-        <View style={styles.filterRow}>
+        <View style={styles.filterRow} accessibilityRole="tablist">
           {([
-            { label: '☰ Lista', value: 'list' },
-            { label: '🗓 Calendário', value: 'calendar' },
-          ] as { label: string; value: 'list' | 'calendar' }[]).map((item) => (
-            <TouchableOpacity
+            { label: 'Lista', icon: 'list', value: 'list' },
+            { label: 'Calendário', icon: 'calendar-alt', value: 'calendar' },
+          ] as { label: string; icon: string; value: 'list' | 'calendar' }[]).map((item) => (
+            <Chip
               key={item.value}
-              style={[styles.filterChip, view === item.value && styles.filterChipActive]}
+              role="tab"
+              label={item.label}
+              icon={item.icon}
+              selected={view === item.value}
               onPress={() => {
                 setView(item.value);
                 setCalSelectedDay(null);
               }}
-            >
-              <Text
-                style={[styles.filterChipText, view === item.value && styles.filterChipTextActive]}
-              >
-                {item.label}
-              </Text>
-            </TouchableOpacity>
+            />
           ))}
         </View>
 
@@ -440,23 +470,25 @@ export default function CoordinationScreen() {
             { label: 'Próximos 90 dias', value: 'next90' },
             { label: 'Todos', value: 'all' },
           ] as { label: string; value: DateRange }[]).map((item) => (
-            <TouchableOpacity
+            <Chip
               key={item.value}
-              style={[styles.filterChip, dateRange === item.value && styles.filterChipActive]}
+              label={item.label}
+              selected={dateRange === item.value}
               onPress={() => setDateRange(item.value)}
-            >
-              <Text
-                style={[
-                  styles.filterChipText,
-                  dateRange === item.value && styles.filterChipTextActive,
-                ]}
-              >
-                {item.label}
-              </Text>
-            </TouchableOpacity>
+            />
           ))}
         </View>
         )}
+
+        {loadError && schedules.length > 0 ? (
+          <Notice
+            tone="warning"
+            message={`${describeLoadError(loadError).title}. Mostrando as escalas carregadas antes.`}
+            actionLabel="Tentar de novo"
+            onAction={() => void loadOverview(true)}
+            style={styles.noticeSpacing}
+          />
+        ) : null}
 
         {/* KPI cards */}
         <View style={styles.kpiGrid}>
@@ -474,14 +506,14 @@ export default function CoordinationScreen() {
           </View>
           <View style={styles.kpiCard}>
             <Text style={styles.kpiValue}>{summary.declined}</Text>
-            <Text style={styles.kpiLabel}>Declinados</Text>
+            <Text style={styles.kpiLabel}>Recusados</Text>
           </View>
         </View>
 
         <View style={styles.kpiRowSingle}>
           <View style={[styles.kpiCardAccent, { borderLeftColor: colors.success }]}>
             <Text style={styles.kpiValue}>{summary.checkedIn}</Text>
-            <Text style={styles.kpiLabel}>Check-ins</Text>
+            <Text style={styles.kpiLabel}>Presenças</Text>
           </View>
           <View style={[styles.kpiCardAccent, { borderLeftColor: colors.highlight }]}>
             <Text style={styles.kpiValue}>{attendanceRate}%</Text>
@@ -493,7 +525,11 @@ export default function CoordinationScreen() {
         {view === 'list' && visibleFixedPending.length > 0 && (
           <View style={styles.fixedPendingCard}>
             <View style={styles.fixedPendingHeader}>
-              <Text style={[styles.fixedPendingTitle, { flex: 1 }]}>
+              <Text
+                style={[styles.fixedPendingTitle, { flex: 1 }]}
+                accessibilityRole="header"
+                accessibilityLabel={`Agenda fixa sem escala: ${visibleFixedPending.length}`}
+              >
                 📌 Agenda fixa sem escala ({visibleFixedPending.length})
               </Text>
               <TouchableOpacity
@@ -503,6 +539,9 @@ export default function CoordinationScreen() {
                 ]}
                 disabled={creatingFixedKey === '__all__'}
                 onPress={handleGenerateAllFixed}
+                accessibilityRole="button"
+                accessibilityLabel="Gerar todas as escalas pendentes"
+                accessibilityState={{ busy: creatingFixedKey === '__all__' }}
               >
                 <Text style={styles.fixedPendingButtonText}>
                   {creatingFixedKey === '__all__' ? 'Gerando...' : '⚡ Gerar todas'}
@@ -533,6 +572,9 @@ export default function CoordinationScreen() {
                     ]}
                     disabled={creatingFixedKey === key}
                     onPress={() => handleCreateFixedSchedule(item)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Criar escala de ${label}, ${fixedDateLabel(item.date)} às ${item.time}`}
+                    accessibilityState={{ busy: creatingFixedKey === key }}
                   >
                     <Text style={styles.fixedPendingButtonText}>
                       {creatingFixedKey === key ? '...' : 'Criar escala'}
@@ -556,26 +598,15 @@ export default function CoordinationScreen() {
             { label: 'Todos', value: 'all' },
             { label: 'Pendentes', value: 'PENDING' },
             { label: 'Confirmados', value: 'CONFIRMED' },
-            { label: 'Declinados', value: 'DECLINED' },
+            { label: 'Recusados', value: 'DECLINED' },
             { label: 'Presenças', value: 'CHECKED_IN' },
           ] as { label: string; value: AssignmentFilter }[]).map((item) => (
-            <TouchableOpacity
+            <Chip
               key={item.value}
-              style={[
-                styles.filterChip,
-                assignmentFilter === item.value && styles.filterChipActive,
-              ]}
+              label={item.label}
+              selected={assignmentFilter === item.value}
               onPress={() => setAssignmentFilter(item.value)}
-            >
-              <Text
-                style={[
-                  styles.filterChipText,
-                  assignmentFilter === item.value && styles.filterChipTextActive,
-                ]}
-              >
-                {item.label}
-              </Text>
-            </TouchableOpacity>
+            />
           ))}
         </View>
         )}
@@ -605,6 +636,8 @@ export default function CoordinationScreen() {
               </TouchableOpacity>
               <TouchableOpacity
                 style={styles.calTodayButton}
+                accessibilityRole="button"
+                accessibilityLabel="Ir para o mês atual"
                 onPress={() => {
                   const now = new Date();
                   setCalMonth(new Date(now.getFullYear(), now.getMonth(), 1));
@@ -627,17 +660,33 @@ export default function CoordinationScreen() {
               <View style={styles.centerState}>
                 <ActivityIndicator size="small" color={colors.primary} />
               </View>
+            ) : loadError && schedules.length === 0 ? (
+              <ErrorState compact error={loadError} onRetry={() => void loadOverview()} />
             ) : (
               <View style={styles.calGrid}>
                 {calCells.map((cell) => {
                   const daySchedules = schedulesByDay.get(cell.key) ?? [];
                   const isToday = cell.key === toDayKey(new Date());
                   const isSelected = calSelectedDay === cell.key;
+                  const swapsOfDay = daySchedules.reduce((sum, s) => sum + (s.counts.swapsPending ?? 0), 0);
                   return (
                     <TouchableOpacity
                       key={cell.key}
                       disabled={daySchedules.length === 0}
                       onPress={() => setCalSelectedDay(isSelected ? null : cell.key)}
+                      accessibilityRole="button"
+                      accessibilityLabel={[
+                        `${agendaDayLabel(cell.key)}${isToday ? ', hoje' : ''}`,
+                        daySchedules.length === 0
+                          ? 'sem escalas'
+                          : daySchedules.length === 1
+                            ? '1 escala'
+                            : `${daySchedules.length} escalas`,
+                        swapsOfDay > 0 ? `${swapsOfDay} ${swapsOfDay === 1 ? 'pedido de troca' : 'pedidos de troca'}` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(', ')}
+                      accessibilityState={{ selected: isSelected, disabled: daySchedules.length === 0 }}
                       style={[
                         styles.calCell,
                         !cell.inMonth && styles.calCellOut,
@@ -675,7 +724,7 @@ export default function CoordinationScreen() {
             )}
 
             {/* Agenda do mês: nomes dos escalados dia a dia */}
-            {!isLoading && agendaDays.length === 0 ? (
+            {!isLoading && !(loadError && schedules.length === 0) && agendaDays.length === 0 ? (
               <Text style={styles.calHint}>Nenhuma escala neste mês.</Text>
             ) : null}
             {!isLoading &&
@@ -685,9 +734,14 @@ export default function CoordinationScreen() {
                 return (
                   <View key={dayKey} style={styles.agendaDay}>
                     <View style={styles.agendaDayHeader}>
-                      <Text style={styles.agendaDayTitle}>{agendaDayLabel(dayKey)}</Text>
+                      <Text style={styles.agendaDayTitle} accessibilityRole="header">{agendaDayLabel(dayKey)}</Text>
                       {calSelectedDay === dayKey ? (
-                        <TouchableOpacity onPress={() => setCalSelectedDay(null)} hitSlop={8}>
+                        <TouchableOpacity
+                          onPress={() => setCalSelectedDay(null)}
+                          style={styles.linkButton}
+                          hitSlop={HIT_SLOP}
+                          accessibilityRole="button"
+                        >
                           <Text style={styles.agendaShowAll}>Ver mês inteiro</Text>
                         </TouchableOpacity>
                       ) : null}
@@ -697,14 +751,23 @@ export default function CoordinationScreen() {
                         <View style={styles.agendaCardHeader}>
                           <View style={styles.agendaCardHeaderText}>
                             <Text style={styles.agendaCardTitle}>{schedule.title}</Text>
+                            {schedule.status && SCHEDULE_STATUS_BADGE[schedule.status] ? (
+                              <Text style={[styles.statusSeal, schedule.status === 'CANCELLED' && styles.statusSealCancelled]}>
+                                {SCHEDULE_STATUS_BADGE[schedule.status]}
+                              </Text>
+                            ) : null}
                             <Text style={styles.agendaCardMeta}>
-                              {formatToBrazilianDate(schedule.date, 'HH:mm')} •{' '}
-                              {schedule.event.location || 'Local a definir'}
+                              {[scheduleTimeLabel(schedule), placeOf(schedule)]
+                                .filter(Boolean)
+                                .join(' • ')}
                             </Text>
                           </View>
                           {(schedule.counts.swapsPending ?? 0) > 0 ? (
                             <View style={[styles.alertChip, styles.alertChipSwap]}>
-                              <Text style={styles.alertChipSwapText}>
+                              <Text
+                                style={styles.alertChipSwapText}
+                                accessibilityLabel={`Pedidos de troca: ${schedule.counts.swapsPending}`}
+                              >
                                 🔁 {schedule.counts.swapsPending}
                               </Text>
                             </View>
@@ -713,7 +776,9 @@ export default function CoordinationScreen() {
 
                         {schedule.assignments.length === 0 ? (
                           <View style={[styles.alertChip, styles.alertChipWarn, styles.agendaEmptyChip]}>
-                            <Text style={styles.alertChipWarnText}>⚠ Nenhum membro escalado</Text>
+                            <Text style={styles.alertChipWarnText} accessibilityLabel="Nenhum membro escalado">
+                              ⚠ Nenhum membro escalado
+                            </Text>
                           </View>
                         ) : (
                           <View style={styles.agendaMemberList}>
@@ -746,6 +811,8 @@ export default function CoordinationScreen() {
                         <TouchableOpacity
                           style={styles.agendaOpenAction}
                           activeOpacity={0.85}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Abrir escala ${schedule.title}`}
                           onPress={() =>
                             router.push({
                               pathname: '/coordination/[scheduleId]',
@@ -753,7 +820,7 @@ export default function CoordinationScreen() {
                             })
                           }
                         >
-                          <Text style={styles.agendaOpenActionText}>Abrir operação</Text>
+                          <Text style={styles.agendaOpenActionText}>Abrir escala</Text>
                         </TouchableOpacity>
                       </View>
                     ))}
@@ -769,6 +836,10 @@ export default function CoordinationScreen() {
           <View style={styles.centerState}>
             <ActivityIndicator size="small" color={colors.primary} />
             <Text style={styles.centerText}>Carregando escalas...</Text>
+          </View>
+        ) : loadError && sortedSchedules.length === 0 ? (
+          <View style={styles.emptyCard}>
+            <ErrorState compact error={loadError} onRetry={() => void loadOverview()} />
           </View>
         ) : sortedSchedules.length === 0 ? (
           <View style={styles.emptyCard}>
@@ -789,25 +860,35 @@ export default function CoordinationScreen() {
                   <View style={styles.scheduleHeader}>
                     <View style={styles.scheduleHeaderText}>
                       <Text style={styles.scheduleTitle}>{schedule.title}</Text>
-                      <Text style={styles.scheduleEvent}>{schedule.event.title}</Text>
+                      {schedule.status && SCHEDULE_STATUS_BADGE[schedule.status] ? (
+                        <Text style={[styles.statusSeal, schedule.status === 'CANCELLED' && styles.statusSealCancelled]}>
+                          {SCHEDULE_STATUS_BADGE[schedule.status]}
+                        </Text>
+                      ) : null}
+                      {/* Escala sem evento repete o próprio título no evento: só mostra se diferente */}
+                      {schedule.event.title && schedule.event.title !== schedule.title ? (
+                        <Text style={styles.scheduleEvent}>{schedule.event.title}</Text>
+                      ) : null}
                       <Text style={styles.scheduleMeta}>
-                        {formatToBrazilianDate(schedule.date, 'dd/MM/yyyy')} às{' '}
-                        {formatToBrazilianDate(schedule.date, 'HH:mm')}
+                        {scheduleWhenLabel(schedule)}
                       </Text>
-                      <Text style={styles.scheduleMeta}>
-                        {schedule.event.location || 'Local a definir'}
-                      </Text>
+                      {placeOf(schedule) ? <Text style={styles.scheduleMeta}>{placeOf(schedule)}</Text> : null}
                       {(schedule.counts.total === 0 || (schedule.counts.swapsPending ?? 0) > 0) && (
                         <View style={styles.alertChipsRow}>
                           {schedule.counts.total === 0 && (
                             <View style={[styles.alertChip, styles.alertChipWarn]}>
-                              <Text style={styles.alertChipWarnText}>⚠ Sem atribuições</Text>
+                              <Text style={styles.alertChipWarnText} accessibilityLabel="Nenhum membro escalado">
+                                ⚠ Nenhum membro escalado
+                              </Text>
                             </View>
                           )}
                           {(schedule.counts.swapsPending ?? 0) > 0 && (
                             <View style={[styles.alertChip, styles.alertChipSwap]}>
-                              <Text style={styles.alertChipSwapText}>
-                                🔁 {schedule.counts.swapsPending} troca(s)
+                              <Text
+                                style={styles.alertChipSwapText}
+                                accessibilityLabel={`Pedidos de troca: ${schedule.counts.swapsPending}`}
+                              >
+                                🔁 {schedule.counts.swapsPending} {schedule.counts.swapsPending === 1 ? 'troca' : 'trocas'}
                               </Text>
                             </View>
                           )}
@@ -826,7 +907,7 @@ export default function CoordinationScreen() {
                   <View style={styles.scheduleKpiRow}>
                     <View style={styles.scheduleKpiItem}>
                       <Text style={styles.scheduleKpiValue}>{schedule.counts.total}</Text>
-                      <Text style={styles.scheduleKpiLabel}>Convocados</Text>
+                      <Text style={styles.scheduleKpiLabel}>Escalados</Text>
                     </View>
                     <View style={styles.scheduleKpiItem}>
                       <Text style={styles.scheduleKpiValue}>{schedule.counts.confirmed}</Text>
@@ -834,7 +915,7 @@ export default function CoordinationScreen() {
                     </View>
                     <View style={styles.scheduleKpiItem}>
                       <Text style={styles.scheduleKpiValue}>{schedule.counts.declined}</Text>
-                      <Text style={styles.scheduleKpiLabel}>Declinados</Text>
+                      <Text style={styles.scheduleKpiLabel}>Recusados</Text>
                     </View>
                     <View style={styles.scheduleKpiItem}>
                       <Text style={styles.scheduleKpiValue}>{schedule.counts.checkedIn}</Text>
@@ -858,11 +939,11 @@ export default function CoordinationScreen() {
                             <Text style={styles.assignmentRole}>{a.role}</Text>
                           </View>
                           {a.hasPendingSwap && (
-                            <TouchableOpacity accessibilityRole="button" accessibilityLabel="Ver pedido de troca"
-                              hitSlop={8}
+                            <TouchableOpacity accessibilityRole="button" accessibilityLabel={`Ver pedido de troca de ${a.memberName}`}
+                              hitSlop={HIT_SLOP}
                               onPress={() =>
                                 Alert.alert(
-                                  '🔁 Pedido de troca',
+                                  'Pedido de troca',
                                   a.pendingSwapMessage
                                     ? `“${a.pendingSwapMessage}”`
                                     : `${a.memberName} pediu troca desta escala (sem mensagem).`,
@@ -886,6 +967,8 @@ export default function CoordinationScreen() {
                         <TouchableOpacity
                           style={styles.expandButton}
                           onPress={() => toggleExpand(schedule.scheduleId)}
+                          accessibilityRole="button"
+                          accessibilityState={{ expanded: !!isExpanded }}
                         >
                           <Text style={styles.expandButtonText}>
                             {isExpanded
@@ -903,6 +986,8 @@ export default function CoordinationScreen() {
                   <TouchableOpacity
                     style={styles.openAction}
                     activeOpacity={0.85}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Abrir escala ${schedule.title}`}
                     onPress={() =>
                       router.push({
                         pathname: '/coordination/[scheduleId]',
@@ -910,7 +995,7 @@ export default function CoordinationScreen() {
                       })
                     }
                   >
-                    <Text style={styles.openActionText}>Abrir operação da escala</Text>
+                    <Text style={styles.openActionText}>Abrir escala</Text>
                   </TouchableOpacity>
                 </View>
               );
@@ -967,7 +1052,6 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     weekTitle: { fontSize: 16, fontWeight: '800', color: colors.text },
     weekHint: { fontSize: 14, color: colors.textSecondary, lineHeight: 19 },
     agentHint: { fontSize: 12, color: colors.textSecondary, lineHeight: 17 },
-    agentChevron: { fontSize: 22, color: colors.textTertiary, fontWeight: '600' },
     scrollView: { flex: 1 },
     header: {
       paddingHorizontal: 18,
@@ -992,20 +1076,6 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 12,
     },
     filterRowSpaced: { marginTop: 4 },
-    filterChip: {
-      paddingHorizontal: 12,
-      paddingVertical: 7,
-      borderRadius: 999,
-      backgroundColor: colors.card,
-      borderWidth: 1,
-      borderColor: colors.border,
-    },
-    filterChipActive: {
-      backgroundColor: `${colors.primary}18`,
-      borderColor: colors.primary,
-    },
-    filterChipText: { fontSize: 12, color: colors.textSecondary, fontWeight: '600' },
-    filterChipTextActive: { color: colors.primary },
     fixedPendingCard: {
       marginHorizontal: 18,
       marginBottom: 12,
@@ -1036,10 +1106,13 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 10,
       paddingHorizontal: 12,
       paddingVertical: 8,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
     },
     fixedPendingButtonDisabled: { opacity: 0.5 },
-    fixedPendingButtonText: { color: '#fff', fontSize: 12, fontWeight: '700' },
+    fixedPendingButtonText: { color: colors.onPrimary, fontSize: 12, fontWeight: '700' },
     fixedPendingMore: { fontSize: 12, color: colors.textSecondary, paddingTop: 8 },
+    noticeSpacing: { marginHorizontal: 18, marginBottom: 10 },
     kpiGrid: {
       flexDirection: 'row',
       flexWrap: 'wrap',
@@ -1047,9 +1120,10 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingHorizontal: 18,
       marginBottom: 10,
     },
+    // Grade 2 × 2: em 4 colunas o rótulo ("Confirmados") quebrava no meio da palavra
     kpiCard: {
       flex: 1,
-      minWidth: '22%',
+      minWidth: '45%',
       backgroundColor: colors.card,
       borderRadius: 14,
       padding: 14,
@@ -1164,26 +1238,44 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       color: colors.warning,
     },
     alertChipSwap: {
-      backgroundColor: '#6d43a518',
-      borderColor: '#6d43a5',
+      backgroundColor: `${colors.swap}1F`,
+      borderColor: colors.swap,
     },
     alertChipSwapText: {
       fontSize: 11,
       fontWeight: '700',
-      color: '#6d43a5',
+      color: colors.swap,
     },
     statusDot: { width: 6, height: 6, borderRadius: 3 },
+    statusSeal: {
+      alignSelf: 'flex-start',
+      overflow: 'hidden',
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+      borderRadius: 999,
+      fontSize: 12,
+      fontWeight: '700',
+      color: colors.textSecondary,
+      backgroundColor: `${colors.textSecondary}1F`,
+    },
+    statusSealCancelled: {
+      color: colors.error,
+      backgroundColor: `${colors.error}1F`,
+    },
+    linkButton: { minHeight: MIN_TOUCH, justifyContent: 'center' },
     statusText: { fontSize: 12, fontWeight: '700' },
     expandButton: {
       paddingVertical: 8,
       paddingHorizontal: 12,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
       alignSelf: 'flex-start',
       backgroundColor: colors.highlightLight,
       borderRadius: 8,
     },
     expandButtonText: { color: colors.highlight, fontSize: 12, fontWeight: '600' },
     noAssignments: {
-      color: colors.textTertiary,
+      color: colors.textSecondary,
       fontSize: 13,
       textAlign: 'center',
       paddingVertical: 4,
@@ -1191,10 +1283,12 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     openAction: {
       backgroundColor: colors.primary,
       paddingVertical: 12,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
       borderRadius: 12,
       alignItems: 'center',
     },
-    openActionText: { fontSize: 14, fontWeight: '700', color: colors.textInverse },
+    openActionText: { fontSize: 14, fontWeight: '700', color: colors.onPrimary },
     centerState: {
       padding: 24,
       alignItems: 'center',
@@ -1224,8 +1318,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 8,
     },
     calNavButton: {
-      width: 34,
-      height: 34,
+      width: MIN_TOUCH,
+      height: MIN_TOUCH,
       borderRadius: 10,
       borderWidth: 1,
       borderColor: colors.border,
@@ -1253,6 +1347,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: `${colors.primary}18`,
       paddingHorizontal: 12,
       paddingVertical: 8,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
     },
     calTodayButtonText: {
       fontSize: 12,
@@ -1403,6 +1499,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderColor: colors.primary,
       borderRadius: 10,
       paddingVertical: 9,
+      minHeight: MIN_TOUCH,
+      justifyContent: 'center',
       alignItems: 'center',
     },
     agendaOpenActionText: {
@@ -1413,7 +1511,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     calHint: {
       marginTop: 12,
       fontSize: 13,
-      color: colors.textTertiary,
+      color: colors.textSecondary,
       textAlign: 'center',
     },
     emptyCard: {

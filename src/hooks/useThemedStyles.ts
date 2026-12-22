@@ -38,3 +38,15 @@ export function useEventColors() {
     ATIVIDADE: colors.eventAtividade,
   }), [colors]);
 }
+
+/**
+ * Cor do tipo de evento no tema atual (legível como texto no cartão nos dois
+ * temas). Tipo desconhecido cai em OTHER. Texto sobre a cor cheia: textOn(cor).
+ */
+export function useEventTypeColor(): (type: string | null | undefined) => string {
+  const colors = useColors();
+  return useMemo(() => {
+    const map = colors.eventTypes as Record<string, string>;
+    return (type) => (type && map[type]) || colors.eventTypes.OTHER;
+  }, [colors]);
+}

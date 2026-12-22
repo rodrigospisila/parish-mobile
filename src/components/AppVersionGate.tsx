@@ -1,14 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, AppState, Linking, Platform, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Alert, AppState, Linking, Platform, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Constants from 'expo-constants';
 import { FontAwesome5 } from '@expo/vector-icons';
 import { useColors } from '../context/ThemeContext';
 import type { ThemeColors } from '../constants/Colors';
-import { getAppConfig } from '../services/appConfigService';
+import { getAppConfig, loadSupportContact } from '../services/appConfigService';
 import { evaluateAppVersion, type AppVersionStatus } from '../utils/appVersion';
-import { SUPPORT_EMAIL, supportMailto } from '../config/links';
+import { getSupportEmail, supportMailto } from '../config/links';
 
 /**
  * Versão mínima do app (Onda 1, contrato C4 — eng-qualidade-12, parte do app).
@@ -77,6 +77,8 @@ export default function AppVersionGate({ children }: { children: React.ReactNode
   }, []);
 
   useEffect(() => {
+    // Contato de suporte da última consulta, para as telas que abrem antes da resposta
+    void loadSupportContact();
     void check();
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'active' && Date.now() - lastCheckRef.current > RECHECK_AFTER_MS) void check();
@@ -92,13 +94,17 @@ export default function AppVersionGate({ children }: { children: React.ReactNode
   };
 
   if (status.kind === 'required') {
+    // Contato definido no servidor (já veio na mesma consulta); senão, o do app
+    const supportEmail = getSupportEmail();
     return (
-      <View
-        style={[styles.blocked, { paddingTop: insets.top + 24, paddingBottom: insets.bottom + 24 }]}
+      // Rola com a fonte do sistema bem aumentada: o botão de atualizar nunca sai da tela
+      <ScrollView
+        style={styles.blockedScreen}
+        contentContainerStyle={[styles.blocked, { paddingTop: insets.top + 24, paddingBottom: insets.bottom + 24 }]}
         accessibilityViewIsModal
       >
         <View style={styles.blockedIcon}>
-          <FontAwesome5 name="sync-alt" size={30} color="#fff" />
+          <FontAwesome5 name="sync-alt" size={30} color={colors.onPrimary} />
         </View>
         <Text style={styles.blockedTitle} accessibilityRole="header">
           Atualize o Parish
@@ -119,14 +125,14 @@ export default function AppVersionGate({ children }: { children: React.ReactNode
           onPress={() =>
             Linking.openURL(
               supportMailto('Ajuda para atualizar o Parish', `Versão instalada: ${status.installed} (${Platform.OS})`),
-            ).catch(() => Alert.alert('Suporte', `Escreva para ${SUPPORT_EMAIL}`))
+            ).catch(() => Alert.alert('Suporte', `Escreva para ${supportEmail}`))
           }
           accessibilityRole="link"
           style={styles.blockedHelp}
         >
-          <Text style={styles.blockedHelpText}>Precisa de ajuda? {SUPPORT_EMAIL}</Text>
+          <Text style={styles.blockedHelpText}>Precisa de ajuda? {supportEmail}</Text>
         </TouchableOpacity>
-      </View>
+      </ScrollView>
     );
   }
 
@@ -158,9 +164,9 @@ export default function AppVersionGate({ children }: { children: React.ReactNode
 function createStyles(colors: ThemeColors) {
   return StyleSheet.create({
     fill: { flex: 1 },
+    blockedScreen: { flex: 1, backgroundColor: colors.background },
     blocked: {
-      flex: 1,
-      backgroundColor: colors.background,
+      flexGrow: 1,
       alignItems: 'center',
       justifyContent: 'center',
       paddingHorizontal: 28,
@@ -183,7 +189,7 @@ function createStyles(colors: ThemeColors) {
       paddingVertical: 15,
       alignItems: 'center',
     },
-    blockedBtnText: { color: '#FFFFFF', fontSize: 16, fontWeight: '800' },
+    blockedBtnText: { color: colors.onPrimary, fontSize: 16, fontWeight: '800' },
     blockedHelp: { marginTop: 18, padding: 6 },
     blockedHelpText: { fontSize: 13, color: colors.textTertiary, textAlign: 'center' },
     notice: {

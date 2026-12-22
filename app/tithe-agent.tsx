@@ -106,6 +106,8 @@ const campaignEligible = (campaign: ManagedCampaign, member: AgentMember, now: n
   if (campaign.parishId && member.parishId && campaign.parishId !== member.parishId) return false;
   return !campaign.communityId || campaign.communityId === member.community?.id;
 };
+/** Chave de envio do formulário (8–64 de [A-Za-z0-9-]): o reenvio com ela não duplica o lançamento */
+const newSubmitKey = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 const kindText = (item: AgentContribution) =>
   item.campaign ? `Oferta · ${item.campaign.name}` : item.kind === 'TITHE' ? `Dízimo · ${monthLabel(item.referenceMonth)}` : 'Oferta';
 const lastContributionText = (member: AgentMember) =>
@@ -156,6 +158,10 @@ function TitheAgentScreen() {
   const [note, setNote] = useState('');
   const [receiptNumber, setReceiptNumber] = useState('');
   const [saving, setSaving] = useState(false);
+  // Trava do duplo toque (vale antes do re-render) e chave do formulário: depois de uma resposta
+  // perdida, tocar de novo em Registrar devolve o mesmo lançamento em vez de criar outro
+  const registering = useRef(false);
+  const submitKey = useRef(newSubmitKey());
   /** Lançamento recém-registrado — abre a sheet de resumo */
   const [done, setDone] = useState<AgentContribution | null>(null);
   const [receiptBusyId, setReceiptBusyId] = useState<string | null>(null);
@@ -252,6 +258,7 @@ function TitheAgentScreen() {
     setAmountText('');
     setNote('');
     setReceiptNumber('');
+    submitKey.current = newSubmitKey();
     // A campanha vale para um lançamento; o próximo volta ao dízimo (evita mandar o dízimo do mês para a campanha sem querer)
     setCampaignTarget(null);
   };
@@ -284,7 +291,7 @@ function TitheAgentScreen() {
   };
 
   const handleRegister = async () => {
-    if (!member) return;
+    if (!member || registering.current) return;
     const amount = parseAmount(amountText);
     if (amount < 1) {
       Alert.alert('Valor', 'Informe um valor a partir de R$ 1,00.');
@@ -293,6 +300,7 @@ function TitheAgentScreen() {
     const target = campaignTarget;
     const trimmedNote = note.trim();
     const trimmedReceipt = receiptNumber.trim();
+    registering.current = true;
     setSaving(true);
     try {
       const result = await registerAgentContribution({
@@ -304,7 +312,12 @@ function TitheAgentScreen() {
         ...(target ? { campaignId: target.id } : {}),
         ...(trimmedNote ? { note: trimmedNote } : {}),
         ...(trimmedReceipt ? { receiptNumber: trimmedReceipt } : {}),
+        idempotencyKey: submitKey.current,
       });
+      submitKey.current = newSubmitKey();
+      if (result.replayed) {
+        Alert.alert('Já estava registrado', 'Este lançamento já tinha sido registrado. Ele não foi duplicado.');
+      }
       setDone(target && !result.campaign ? { ...result, campaign: { id: target.id, name: target.name } } : result);
       // Card do fiel já mostra este lançamento como o último
       setMember((current) =>
@@ -322,13 +335,26 @@ function TitheAgentScreen() {
       );
       void load();
     } catch (error: any) {
-      Alert.alert('Não foi possível registrar', error?.message ?? 'Tente novamente.');
+      if (error?.status == null || error?.status === 409) {
+        // Sem resposta (a conexão pode ter caído DEPOIS de gravar) ou registro em andamento:
+        // a lista mostra se entrou, antes de o agente tentar de novo
+        Alert.alert(
+          'Confira antes de registrar de novo',
+          error?.status === 409
+            ? error.message
+            : 'A conexão caiu antes da resposta. Confira em "Lançados por mim" se o lançamento entrou antes de registrar de novo.',
+        );
+        void load();
+      } else {
+        Alert.alert('Não foi possível registrar', error?.message ?? 'Tente novamente.');
+      }
       // Campanha saiu do ar entre o toque e o envio: solta o chip e recarrega a lista
       if (target && error?.status === 400 && /campanha/i.test(String(error?.message ?? ''))) {
         setCampaignTarget(null);
         void load();
       }
     } finally {
+      registering.current = false;
       setSaving(false);
     }
   };
@@ -528,7 +554,13 @@ function TitheAgentScreen() {
                 <Text style={styles.sectionTitle}>Contribuição</Text>
                 {campaignTarget ? (
                   <>
-                    <TouchableOpacity style={styles.targetChip} onPress={() => setCampaignTarget(null)} hitSlop={6}>
+                    <TouchableOpacity
+                      style={styles.targetChip}
+                      onPress={() => setCampaignTarget(null)}
+                      hitSlop={6}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Para: ${campaignTarget.name}. Tocar para voltar ao dízimo`}
+                    >
                       <Text style={styles.targetChipText} numberOfLines={1}>
                         Para: {campaignTarget.name}
                       </Text>
@@ -546,6 +578,8 @@ function TitheAgentScreen() {
                         key={option}
                         style={[styles.kindChip, kind === option && styles.kindChipOn]}
                         onPress={() => setKind(option)}
+                        accessibilityRole="radio"
+                        accessibilityState={{ checked: kind === option }}
                       >
                         <Text style={[styles.kindChipText, kind === option && styles.kindChipTextOn]}>
                           {option === 'TITHE' ? 'Dízimo' : 'Oferta'}
@@ -564,6 +598,8 @@ function TitheAgentScreen() {
                           key={m}
                           style={[styles.monthChip, referenceMonth === m && styles.kindChipOn]}
                           onPress={() => setReferenceMonth(m)}
+                          accessibilityRole="radio"
+                          accessibilityState={{ checked: referenceMonth === m }}
                         >
                           <Text style={[styles.kindChipText, referenceMonth === m && styles.kindChipTextOn]}>
                             {monthLabel(m, true)}
@@ -582,6 +618,8 @@ function TitheAgentScreen() {
                       key={preset}
                       style={[styles.preset, parseAmount(amountText) === preset && styles.presetOn]}
                       onPress={() => setAmountText(String(preset))}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: parseAmount(amountText) === preset }}
                     >
                       <Text style={[styles.presetText, parseAmount(amountText) === preset && styles.presetTextOn]}>
                         {money(preset)}
@@ -609,6 +647,8 @@ function TitheAgentScreen() {
                       key={option}
                       style={[styles.kindChip, method === option && styles.kindChipOn]}
                       onPress={() => setMethod(option)}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: method === option }}
                     >
                       <Text style={[styles.kindChipText, method === option && styles.kindChipTextOn]}>
                         {PRESENTIAL_METHOD_LABELS[option]}
@@ -628,6 +668,8 @@ function TitheAgentScreen() {
                             key={campaign.id}
                             style={[styles.kindChip, on && styles.kindChipOn]}
                             onPress={() => setCampaignTarget(on ? null : campaign)}
+                            accessibilityRole="radio"
+                            accessibilityState={{ checked: on }}
                           >
                             <Text style={[styles.kindChipText, on && styles.kindChipTextOn]} numberOfLines={1}>
                               {CAMPAIGN_KIND_LABELS[campaign.kind] === 'Fundo' ? '🏦 ' : '🎯 '}
@@ -802,13 +844,41 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
     rowGap: { flexDirection: 'row', gap: 8, marginTop: 4 },
     kindRow: { flexDirection: 'row', gap: 8, flexWrap: 'wrap' },
-    kindChip: { borderWidth: 1, borderColor: colors.border, borderRadius: 999, paddingHorizontal: 12, paddingVertical: 6, maxWidth: '100%' },
-    monthChip: { borderWidth: 1, borderColor: colors.border, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 6 },
+    // Alvo de toque de 44 pt (chips de escolha única: tipo, mês, meio, campanha)
+    kindChip: {
+      borderWidth: 1,
+      borderColor: colors.inputBorder,
+      borderRadius: 999,
+      paddingHorizontal: 14,
+      paddingVertical: 8,
+      minHeight: 44,
+      justifyContent: 'center',
+      maxWidth: '100%',
+    },
+    monthChip: {
+      borderWidth: 1,
+      borderColor: colors.inputBorder,
+      borderRadius: 999,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      minHeight: 44,
+      justifyContent: 'center',
+    },
     kindChipOn: { borderColor: colors.primary, backgroundColor: colors.primary + '18' },
     kindChipText: { fontSize: 12.5, fontWeight: '600', color: colors.textSecondary },
     kindChipTextOn: { color: colors.primary },
     presetRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-    preset: { flexGrow: 1, flexBasis: 70, borderWidth: 1, borderColor: colors.border, borderRadius: 10, paddingVertical: 8, alignItems: 'center' },
+    preset: {
+      flexGrow: 1,
+      flexBasis: 70,
+      borderWidth: 1,
+      borderColor: colors.inputBorder,
+      borderRadius: 10,
+      paddingVertical: 8,
+      minHeight: 44,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
     presetOn: { borderColor: colors.primary, backgroundColor: colors.primary + '18' },
     presetText: { fontSize: 13, fontWeight: '700', color: colors.textSecondary },
     presetTextOn: { color: colors.primary },
@@ -856,7 +926,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     inputMultiline: { minHeight: 64, textAlignVertical: 'top' },
     primaryBtn: { backgroundColor: colors.primary, borderRadius: 12, paddingVertical: 12, alignItems: 'center', marginTop: 4 },
-    primaryBtnText: { color: '#fff', fontWeight: '800', fontSize: 15 },
+    primaryBtnText: { color: colors.onPrimary, fontWeight: '800', fontSize: 15 },
     secondaryBtnSm: { borderWidth: 1, borderColor: colors.primary, borderRadius: 10, paddingVertical: 9, paddingHorizontal: 12, alignItems: 'center' },
     secondaryBtnSmText: { color: colors.primary, fontWeight: '700', fontSize: 13 },
     hint: { fontSize: 12, color: colors.textTertiary, lineHeight: 17 },
@@ -872,8 +942,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     intentTitle: { fontSize: 14, fontWeight: '700', color: colors.text },
     intentMeta: { fontSize: 12, color: colors.textSecondary, marginTop: 2 },
     badge: { fontSize: 11, fontWeight: '800', borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3, overflow: 'hidden' },
-    badge_CONFIRMED: { backgroundColor: '#eaf7ef', color: '#15803d' },
-    badge_CANCELLED: { backgroundColor: '#fdecec', color: '#b91c1c' },
+    badge_CONFIRMED: { backgroundColor: colors.success + '1F', color: colors.success },
+    badge_CANCELLED: { backgroundColor: colors.error + '1F', color: colors.error },
     badgeTither: { backgroundColor: colors.primary + '18', color: colors.primary, marginTop: 2 },
     link: { fontSize: 12.5, fontWeight: '700', color: colors.primary, marginTop: 2 },
     undoLink: { fontSize: 12.5, fontWeight: '700', color: colors.error, marginTop: 2 },

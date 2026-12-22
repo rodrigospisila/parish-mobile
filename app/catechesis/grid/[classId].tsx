@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -9,10 +9,13 @@ import {
   Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import { Stack, useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { FontAwesome5 } from '@expo/vector-icons';
+import { format } from 'date-fns';
+import { ptBR } from 'date-fns/locale';
 import { useColors } from '../../../src/context/ThemeContext';
+import { useFontScale } from '../../../src/hooks/useFontScale';
 import { usePlanLock } from '../../../src/context/EntitlementsContext';
 import { PlanLockedScreen } from '../../../src/components/PlanLockedState';
 import {
@@ -21,13 +24,22 @@ import {
   getAttendanceGrid,
   markSessionAttendance,
 } from '../../../src/services/catechesisService';
+import { ErrorState, Notice } from '../../../src/components/ui';
 
 const NAME_WIDTH = 132;
 const CELL_WIDTH = 46;
-const ROW_HEIGHT = 40;
+const ROW_HEIGHT = 44;
 
 /** Estado de uma célula ('empty' = sem chamada). */
 type CellState = 'present' | 'late' | 'absent' | 'justified' | 'empty';
+/** O que o leitor de tela fala de cada célula */
+const STATE_SPOKEN: Record<CellState, string> = {
+  present: 'Presente',
+  late: 'Presente com atraso',
+  absent: 'Falta',
+  justified: 'Falta justificada',
+  empty: 'Sem registro',
+};
 const NEXT_STATE: Record<CellState, CellState> = {
   empty: 'present',
   present: 'late',
@@ -49,11 +61,19 @@ export default function AttendanceGridScreen() {
   });
   const router = useRouter();
   const colors = useColors();
-  const styles = createStyles(colors);
+  // Fonte grande do sistema: as células crescem junto com a letra
+  const { scaled } = useFontScale();
+  const styles = createStyles(colors, {
+    nameWidth: scaled(NAME_WIDTH),
+    cellWidth: scaled(CELL_WIDTH),
+    rowHeight: scaled(ROW_HEIGHT),
+  });
   const { classId } = useLocalSearchParams<{ classId: string }>();
 
   const [grid, setGrid] = useState<AttendanceGrid | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  /** Falha de rede/servidor: sem a folha não pode aparecer "nenhum encontro" */
+  const [loadError, setLoadError] = useState<unknown>(null);
   // Toques ficam em RASCUNHO — só "Salvar chamada" grava (passar pelo F no
   // ciclo não pode avisar falta à família)
   const [draft, setDraft] = useState<Record<string, CellState>>({});
@@ -64,9 +84,10 @@ export default function AttendanceGridScreen() {
     setIsLoading(true);
     try {
       setGrid(await getAttendanceGrid(classId));
+      setLoadError(null);
       trackPlan(null);
-    } catch (error: any) {
-      if (!trackPlan(error)) Alert.alert('Folha de presença', error?.message ?? 'Não foi possível carregar.');
+    } catch (error) {
+      if (!trackPlan(error)) setLoadError(error);
     } finally {
       setIsLoading(false);
     }
@@ -78,6 +99,25 @@ export default function AttendanceGridScreen() {
       void load();
     }, [load]),
   );
+
+  // Rascunho por salvar: voltar (seta, gesto ou botão do Android) pergunta antes de descartar
+  const navigation = useNavigation();
+  const hasDraft = Object.keys(draft).length > 0;
+  useEffect(() => {
+    if (!hasDraft) return undefined;
+    return navigation.addListener('beforeRemove', (event) => {
+      event.preventDefault();
+      Alert.alert(
+        'Descartar a chamada não salva?',
+        'As marcações feitas na folha ainda não foram salvas.',
+        [
+          { text: 'Continuar marcando', style: 'cancel' },
+          { text: 'Descartar', style: 'destructive', onPress: () => navigation.dispatch(event.data.action) },
+        ],
+        { cancelable: true },
+      );
+    });
+  }, [navigation, hasDraft]);
 
   const markMap = useMemo(() => {
     const map = new Map<string, AttendanceGridMark>();
@@ -165,12 +205,20 @@ export default function AttendanceGridScreen() {
     if (state === 'justified') {
       return { label: hasCertificate ? 'FJ📎' : 'FJ', color: colors.warning, bg: colors.warning + '18' };
     }
-    return { label: 'F', color: colors.error ?? '#d9534f', bg: (colors.error ?? '#d9534f') + '18' };
+    return { label: 'F', color: colors.error, bg: colors.error + '18' };
   };
 
   const dateLabel = (iso: string) => {
     const date = new Date(iso);
     return `${String(date.getUTCDate()).padStart(2, '0')}/${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+  };
+
+  /** Data do encontro por extenso para o leitor de tela (ex.: "quarta-feira, 23 de dezembro") */
+  const spokenDate = (iso: string) => {
+    const date = new Date(iso);
+    return format(new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()), "EEEE, d 'de' MMMM", {
+      locale: ptBR,
+    });
   };
 
   if (planLocked) {
@@ -179,21 +227,41 @@ export default function AttendanceGridScreen() {
 
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
-      <Stack.Screen options={{ headerShown: false }} />
+      <Stack.Screen options={{ headerShown: false, gestureEnabled: !hasDraft }} />
       <View style={styles.header}>
-        <TouchableOpacity accessibilityRole="button" accessibilityLabel="Voltar" style={styles.headerBtn} onPress={() => router.back()} hitSlop={10}>
+        <TouchableOpacity accessibilityRole="button" accessibilityLabel="Voltar" style={styles.headerBtn} onPress={() => router.back()}>
           <FontAwesome5 name="arrow-left" size={17} color={colors.text} />
         </TouchableOpacity>
-        <Text style={styles.headerTitle}>🗒 Folha de presença</Text>
+        <Text style={styles.headerTitle} accessibilityRole="header">Folha de presença</Text>
         <View style={styles.headerBtn} />
       </View>
-      <Text style={styles.subtitle}>
+      <Text
+        style={styles.subtitle}
+        accessibilityLabel="Toque na célula para mudar: presente, atraso, falta, falta justificada ou limpar. Nada é gravado até tocar em Salvar chamada."
+      >
         Toque na célula: presente → atraso → falta → falta justificada → limpar · nada grava até “Salvar chamada”
       </Text>
 
-      {isLoading ? (
+      {!!loadError && grid && (
+        <Notice
+          tone="warning"
+          message="Não foi possível atualizar a folha agora — o que aparece pode estar desatualizado."
+          actionLabel="Tentar de novo"
+          onAction={() => void load()}
+          style={styles.notice}
+        />
+      )}
+      {isLoading && !grid ? (
         <ActivityIndicator size="large" color={colors.primary} style={{ marginTop: 40 }} />
-      ) : !grid || grid.sessions.length === 0 ? (
+      ) : !grid ? (
+        <ErrorState
+          error={loadError}
+          title="Não foi possível carregar a folha de presença"
+          message={loadError instanceof Error && loadError.message ? loadError.message : undefined}
+          onRetry={() => void load()}
+          retrying={isLoading}
+        />
+      ) : grid.sessions.length === 0 ? (
         <Text style={styles.emptyText}>Nenhum encontro criado ainda nesta turma.</Text>
       ) : (
         <ScrollView horizontal showsHorizontalScrollIndicator bounces={false}>
@@ -209,7 +277,7 @@ export default function AttendanceGridScreen() {
                 </View>
               ))}
               <View style={[styles.cell, styles.headCell]}>
-                <Text style={styles.headText}>%</Text>
+                <Text style={styles.headText} accessibilityLabel="Percentual de presença">%</Text>
               </View>
             </View>
             <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 24 }}>
@@ -243,13 +311,20 @@ export default function AttendanceGridScreen() {
                           activeOpacity={0.6}
                           disabled={saving}
                           onPress={() => cycleCell(session.id, student.enrollmentId)}
+                          accessibilityRole="button"
+                          accessibilityLabel={`${student.member.fullName}, ${spokenDate(session.date)}: ${STATE_SPOKEN[state]}${
+                            state === 'justified' && markMap.get(key)?.hasCertificate ? ', com atestado' : ''
+                          }${dirty ? ', não salvo' : ''}`}
+                          accessibilityHint="Toque para mudar"
                         >
                           <Text style={[styles.cellText, { color: visual.color }]}>{visual.label}</Text>
                         </TouchableOpacity>
                       );
                     })}
                     <View style={styles.cell}>
-                      <Text style={styles.pctText}>{pct}</Text>
+                      <Text style={styles.pctText} accessibilityLabel={`${student.member.fullName}: presença ${pct === '—' ? 'sem registro' : pct}`}>
+                        {pct}
+                      </Text>
                     </View>
                   </View>
                 );
@@ -261,13 +336,20 @@ export default function AttendanceGridScreen() {
 
       {Object.keys(draft).length > 0 && (
         <View style={styles.saveBar}>
-          <TouchableOpacity style={styles.discardBtn} disabled={saving} onPress={() => setDraft({})}>
+          <TouchableOpacity
+            style={styles.discardBtn}
+            disabled={saving}
+            onPress={() => setDraft({})}
+            accessibilityRole="button"
+            accessibilityLabel="Descartar as marcações não salvas"
+          >
             <Text style={styles.discardBtnText}>Descartar</Text>
           </TouchableOpacity>
           <TouchableOpacity
             style={[styles.saveBtn, saving && { opacity: 0.6 }]}
             disabled={saving}
             onPress={() => void saveDraft()}
+            accessibilityRole="button"
           >
             <Text style={styles.saveBtnText}>
               {saving ? 'Salvando…' : `Salvar chamada (${Object.keys(draft).length})`}
@@ -276,13 +358,21 @@ export default function AttendanceGridScreen() {
         </View>
       )}
       {!isLoading && grid && grid.sessions.length > 0 && (
-        <Text style={styles.legend}>P presente · P🕒 atraso · F falta · FJ justificada · 📎 atestado · borda azul = não salvo</Text>
+        <Text
+          style={styles.legend}
+          accessibilityLabel="Legenda: P presente, P com relógio atraso, F falta, FJ falta justificada, clipe atestado, borda azul não salvo"
+        >
+          P presente · P🕒 atraso · F falta · FJ justificada · 📎 atestado · borda azul = não salvo
+        </Text>
       )}
     </SafeAreaView>
   );
 }
 
-const createStyles = (colors: ReturnType<typeof useColors>) =>
+const createStyles = (
+  colors: ReturnType<typeof useColors>,
+  size: { nameWidth: number; cellWidth: number; rowHeight: number },
+) =>
   StyleSheet.create({
     safe: { flex: 1, backgroundColor: colors.background },
     header: {
@@ -295,7 +385,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderBottomColor: colors.border,
       backgroundColor: colors.surface,
     },
-    headerBtn: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
+    headerBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
     headerTitle: { fontSize: 16, fontWeight: '800', color: colors.text },
     subtitle: {
       fontSize: 11.5,
@@ -304,10 +394,11 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingVertical: 8,
     },
     emptyText: { fontSize: 14, color: colors.textSecondary, textAlign: 'center', marginTop: 32 },
+    notice: { marginHorizontal: 14, marginBottom: 8 },
     row: { flexDirection: 'row' },
     nameCell: {
-      width: NAME_WIDTH,
-      height: ROW_HEIGHT,
+      width: size.nameWidth,
+      minHeight: size.rowHeight,
       justifyContent: 'center',
       paddingHorizontal: 8,
       borderBottomWidth: StyleSheet.hairlineWidth,
@@ -316,8 +407,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     nameText: { fontSize: 12, fontWeight: '600', color: colors.text },
     cell: {
-      width: CELL_WIDTH,
-      height: ROW_HEIGHT,
+      width: size.cellWidth,
+      minHeight: size.rowHeight,
       alignItems: 'center',
       justifyContent: 'center',
       borderBottomWidth: StyleSheet.hairlineWidth,
@@ -341,6 +432,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.surface,
     },
     discardBtn: {
+      minHeight: 48,
       paddingHorizontal: 14,
       justifyContent: 'center',
       borderWidth: 1.5,
@@ -351,11 +443,13 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     saveBtn: {
       flex: 1,
       alignItems: 'center',
+      justifyContent: 'center',
       paddingVertical: 12,
+      minHeight: 48,
       backgroundColor: colors.primary,
       borderRadius: 10,
     },
-    saveBtnText: { fontSize: 14.5, fontWeight: '800', color: '#fff' },
+    saveBtnText: { fontSize: 14.5, fontWeight: '800', color: colors.onPrimary },
     legend: {
       fontSize: 11,
       color: colors.textTertiary,

@@ -1,7 +1,7 @@
-import api, { getErrorMessage } from '../config/api';
+// USE_MOCK de config/api: só vale em desenvolvimento (nunca num build/OTA de produção)
+import api, { USE_MOCK, getErrorMessage } from '../config/api';
 import { MassSchedule, MassScheduleType, ScheduleCancellation } from '../types';
-
-const USE_MOCK = process.env.EXPO_PUBLIC_USE_MOCK === 'true';
+import { readCache, writeCache } from '../utils/offlineCache';
 
 const massScheduleTypeLabels: Record<string, string> = {
   MASS: 'Missa',
@@ -29,6 +29,31 @@ export const getMassSchedules = async (communityId: string): Promise<MassSchedul
     return response.data;
   } catch (error) {
     throw new Error(getErrorMessage(error));
+  }
+};
+
+/**
+ * Horários fixos da comunidade com cópia no aparelho: sem internet (ou com o
+ * servidor fora), devolve a última lista salva com `fromCache`, `cachedAt` e o
+ * erro original — a tela avisa que é de antes e não mostra "Acontecendo agora".
+ * Sem cópia salva, relança o erro original (sem traduzir: a tela escolhe o texto).
+ */
+export const getMassSchedulesWithCache = async (
+  communityId: string,
+): Promise<{ data: MassSchedule[]; fromCache: boolean; cachedAt?: number; error?: unknown }> => {
+  if (USE_MOCK) {
+    return { data: [], fromCache: false };
+  }
+
+  const key = `mass-schedules:${communityId}`;
+  try {
+    const response = await api.get<MassSchedule[]>('/mass-schedules', { params: { communityId } });
+    await writeCache(key, response.data);
+    return { data: response.data, fromCache: false };
+  } catch (error) {
+    const cached = await readCache<MassSchedule[]>(key);
+    if (cached) return { data: cached.data, fromCache: true, cachedAt: cached.cachedAt, error };
+    throw error;
   }
 };
 

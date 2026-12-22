@@ -4,7 +4,7 @@ import { TITHE_HIDDEN } from '../config/storeRules';
 /**
  * Para onde leva o toque numa notificação (push do backend ou lembrete local).
  * Função pura: usada pelo ouvinte de toque, pelo app aberto a frio (cold start)
- * e, no futuro, pela central /notifications.
+ * e pelos cartões da central /notifications (com o `data` de /notifications/mine).
  *
  * Mapa tipo → tela (levantado em parish-backend/src em 19/10/2026; `type` é o
  * NotificationType quando o backend o manda em `data`, `kind` é o campo próprio
@@ -15,8 +15,10 @@ import { TITHE_HIDDEN } from '../config/storeRules';
  * | kind finance-statement (+statementId)                    | /tithe (sheet do balancete)             |
  * | kind tithe-* (campaign, confirmed, schedule, charge…)    | /tithe                                  |
  * | kind assignment-created / assignment-replaced / schedule-reminder / response-nudge / couple-declined (+assignmentId) | Minha Escala, card destacado |
- * | kind schedule-cancelled / team-broadcast (+scheduleId)  | Minha Escala                            |
+ * | kind schedule-cancelled / schedule-reopened / team-broadcast (+scheduleId) | Minha Escala          |
+ * | kind assignment-removed / assignment-replaced-out (sem ids) | Minha Escala, sem destaque           |
  * | kind swap-requested (+swapId, scheduleId)                | Minha Escala, convite de troca destacado — NUNCA a coordenação |
+ * | kind swap-accepted só com swapId (aviso à coordenação)   | Coordenação (ou Minha Escala)           |
  * | kind assignment-declined (coordenação, inclusive casal)  | /coordination/[scheduleId] — só se coordena; senão Minha Escala |
  * | sem kind (backend antigo): type ASSIGNMENT_* / SCHEDULE_* e o título ("Recusa em …" = coordenação; "Escala recusada em casal" = cônjuge) | mesmas telas |
  * | kind chat (+enrollmentId)                                | /catechesis/chat/[enrollmentId]         |
@@ -26,6 +28,8 @@ import { TITHE_HIDDEN } from '../config/storeRules';
  * | kind join-request (pedido para entrar em pastoral)      | Início (pendências da coordenação)      |
  * | kind join-request-reviewed / communityPastoralId (aviso da pastoral) | Pastorais                   |
  * | kind security-new-device                                 | /security                               |
+ * | kind prayer-request-approved / -rejected (autor)         | /prayer-requests ("Meus pedidos")       |
+ * | kind prayer-request-pending / -reported (moderação)      | /notifications (a fila é no painel)     |
  * | kind mass-schedule-cancelled/-restored (+communityId)    | /comunidade/[communityId] (horários)    |
  * | eventId (lembrete de evento, local ou do backend)        | Calendário                              |
  * | massScheduleId (lembrete local de horário favorito)      | Calendário                              |
@@ -72,6 +76,15 @@ const SCHEDULE_KINDS_OWN = new Set([
   'couple-declined',
 ]);
 
+/** Kinds de escala que só levam a Minha Escala, sem card destacado. */
+const SCHEDULE_KINDS_GENERAL = new Set([
+  'schedule-cancelled',
+  'schedule-reopened',
+  'team-broadcast',
+  'assignment-removed',
+  'assignment-replaced-out',
+]);
+
 /** Minha Escala na seção de trocas, com o convite destacado. */
 const mySwaps = (swapId?: string): Href =>
   (swapId ? { pathname: '/(tabs)/schedule', params: { swapId } } : '/(tabs)/schedule') as Href;
@@ -80,6 +93,16 @@ const mySchedule = (assignmentId?: string): Href =>
   (assignmentId
     ? { pathname: '/(tabs)/schedule', params: { assignmentId } }
     : '/(tabs)/schedule') as Href;
+
+/**
+ * Aviso do dízimo/balancete: `kind` tithe-* ou finance-statement, ou o tipo
+ * TITHE (na central de avisos o tipo vem no próprio item, não em `data`).
+ */
+export function isTitheNotification(data: Data, notificationType?: string | null): boolean {
+  const kind = data && typeof data === 'object' ? str(data.kind) : '';
+  const type = notificationType ?? (data && typeof data === 'object' ? str(data.type) : '');
+  return type === 'TITHE' || kind === 'finance-statement' || kind.startsWith('tithe');
+}
 
 /** Tela de destino do toque; null = notificação sem destino (ex.: teste). */
 export function resolveNotificationRoute(data: Data, context: NotificationRouteContext): Href | null {
@@ -93,8 +116,9 @@ export function resolveNotificationRoute(data: Data, context: NotificationRouteC
   if (type === 'test') return null;
 
   // ---- Dízimo e finanças ----
-  // No iOS o dízimo fica escondido (src/config/storeRules.ts): o toque abre a lista
-  if (TITHE_HIDDEN && (kind === 'finance-statement' || kind.startsWith('tithe'))) return '/notifications' as Href;
+  // No iOS o dízimo fica escondido (src/config/storeRules.ts): o toque não
+  // navega (a central de avisos também esconde esses avisos)
+  if (TITHE_HIDDEN && isTitheNotification(data)) return null;
   if (kind === 'finance-statement') {
     // Balancete publicado: a tela do dízimo abre a seção Transparência e, com statementId, já mostra a sheet dele
     const statementId = str(data.statementId);
@@ -110,6 +134,12 @@ export function resolveNotificationRoute(data: Data, context: NotificationRouteC
   const assignmentId = str(data.assignmentId);
   const swapId = str(data.swapId);
 
+  // Troca aceita avisada à coordenação (só swapId, sem assignmentId): não há
+  // convite para destacar — vai para a Coordenação (ou Minha Escala)
+  if (kind === 'swap-accepted' && !assignmentId) {
+    return (context.canCoordinate ? '/(tabs)/coordination' : '/(tabs)/schedule') as Href;
+  }
+
   // Convite de troca: o assignmentId é de QUEM pediu — abre as trocas em
   // Minha Escala; NUNCA a coordenação (mesmo trazendo scheduleId)
   if (kind.startsWith('swap') || swapId) return mySwaps(swapId || undefined);
@@ -121,7 +151,9 @@ export function resolveNotificationRoute(data: Data, context: NotificationRouteC
       ? ({ pathname: '/coordination/[scheduleId]', params: { scheduleId } } as Href)
       : mySchedule();
   }
-  if (kind === 'schedule-cancelled' || kind === 'team-broadcast') return mySchedule();
+  // Retirado/substituído pela coordenação (sem scheduleId nem assignmentId: a
+  // atribuição não existe mais) e escala reaberta: Minha Escala, sem destaque
+  if (SCHEDULE_KINDS_GENERAL.has(kind)) return mySchedule();
 
   // Backend antigo (sem kind): type e título
   if (scheduleId) {
@@ -154,6 +186,9 @@ export function resolveNotificationRoute(data: Data, context: NotificationRouteC
   if (kind === 'join-request') return '/(tabs)' as Href;
   if (kind === 'join-request-reviewed' || str(data.communityPastoralId)) return '/(tabs)/pastorals' as Href;
   if (kind === 'security-new-device') return '/security' as Href;
+  // Pedido de oração aprovado/não publicado: o autor acompanha em "Meus pedidos".
+  // Pendente/denunciado (moderação) fica na central: a fila de aprovação é no painel
+  if (kind === 'prayer-request-approved' || kind === 'prayer-request-rejected') return '/prayer-requests' as Href;
 
   // ---- Horários e eventos ----
   if (kind === 'mass-schedule-cancelled' || kind === 'mass-schedule-restored') {
@@ -174,7 +209,7 @@ export interface NotificationResponseLike {
 
 /**
  * Chave de UM toque: id + data de entrega + ação. O lembrete semanal do
- * horário favorito (CALENDAR com repeats) mantém o mesmo identifier em toda
+ * horário favorito (gatilho WEEKLY) mantém o mesmo identifier em toda
  * ocorrência — sem a data, o toque da semana seguinte parecia repetido e não
  * navegava. O cold start e o ouvinte entregam o MESMO toque com a mesma data.
  */

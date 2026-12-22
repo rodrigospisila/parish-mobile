@@ -28,6 +28,20 @@ export const getAuthHeader = async (): Promise<Record<string, string>> => {
   return token ? { Authorization: `Bearer ${token}` } : {};
 };
 
+/**
+ * A conta tem foto? (para só oferecer "Remover foto" quando houver). HEAD
+ * evita baixar a imagem; sem foto a API responde 204 (?optional=1) ou 404
+ * (servidor antigo). Sem resposta: null (a tela oferece a opção mesmo assim).
+ */
+export const hasAvatar = async (userId: string): Promise<boolean | null> => {
+  try {
+    const response = await api.head(`/users/${userId}/avatar`, { params: { optional: '1' } });
+    return response.status === 200;
+  } catch (error: any) {
+    return error?.response ? false : null;
+  }
+};
+
 export const uploadMyAvatar = async (asset: {
   uri: string;
   mimeType?: string | null;

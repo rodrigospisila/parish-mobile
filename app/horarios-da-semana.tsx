@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -14,7 +14,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Stack, useRouter } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { FontAwesome5 } from '@expo/vector-icons';
@@ -33,6 +33,8 @@ import {
   getScheduleCancellations,
   reactivateScheduleDate,
 } from '../src/services/massScheduleService';
+import { TerritoryCommunity, getCommunityAncestors, listCommunities } from '../src/services/churchService';
+import SelectModal from '../src/components/SelectModal';
 import { parseLocal, typeLabel } from '../src/components/map/format';
 import { chaveDaquiA } from '../src/utils/suspensoes';
 import { aoVivo, intervalo } from '../src/utils/aoVivo';
@@ -46,6 +48,8 @@ import { aoVivo, intervalo } from '../src/utils/aoVivo';
  */
 
 const DAYS_AHEAD = 7;
+/** Papéis que avisam "não haverá" em qualquer comunidade da paróquia */
+const PARISH_LEVEL_ROLES = ['PARISH_ADMIN', 'DIOCESAN_ADMIN', 'SYSTEM_ADMIN'];
 const REASON_MAX = 140;
 const REASON_PRESETS = ['Agenda dos padres', 'Feriado', 'Padre em viagem/retiro', 'Outro'] as const;
 type Preset = (typeof REASON_PRESETS)[number];
@@ -115,18 +119,51 @@ type Sheet =
 export default function WeeklySchedulesScreen() {
   const colors = useColors();
   const styles = useMemo(() => createStyles(colors), [colors]);
+  const insets = useSafeAreaInsets();
   const router = useRouter();
   const { user } = useAuth();
   const { activeCommunityId, activeCommunityName } = useCommunity();
 
   const allowed = canManageScheduleCancellations(user?.role);
   // Coordenação de comunidade só gerencia a própria; os demais seguem a comunidade em foco
-  const communityId =
+  const focusCommunityId =
     user?.role === 'COMMUNITY_COORDINATOR' ? user?.communityId : activeCommunityId ?? user?.communityId;
-  const communityName =
+  const focusCommunityName =
     user?.role === 'COMMUNITY_COORDINATOR' || !activeCommunityId
       ? user?.community?.name
       : activeCommunityName ?? user?.community?.name;
+
+  // Pároco, diocese e plataforma escolhem qualquer comunidade da paróquia (a matriz
+  // e as capelas) — a comunidade em foco do Início é só o ponto de partida. O
+  // servidor continua decidindo o escopo de cada aviso.
+  const choosesCommunity = !!user?.role && PARISH_LEVEL_ROLES.includes(user.role);
+  const [parishCommunities, setParishCommunities] = useState<TerritoryCommunity[]>([]);
+  const [picked, setPicked] = useState<TerritoryCommunity | null>(null);
+  useEffect(() => {
+    setPicked(null);
+    setParishCommunities([]);
+    if (!allowed || !choosesCommunity || !focusCommunityId) return;
+    let alive = true;
+    (async () => {
+      try {
+        const parishId =
+          user?.role === 'PARISH_ADMIN' && user.parishId
+            ? user.parishId
+            : (await getCommunityAncestors(focusCommunityId))?.parishId;
+        if (!parishId) return;
+        const list = await listCommunities(parishId);
+        if (alive) setParishCommunities(list);
+      } catch {
+        // Sem a lista, a tela segue com a comunidade em foco
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [allowed, choosesCommunity, focusCommunityId, user?.role, user?.parishId]);
+
+  const communityId = picked?.id ?? focusCommunityId;
+  const communityName = picked?.name ?? focusCommunityName;
 
   const [items, setItems] = useState<FixedOccurrence[]>([]);
   const [details, setDetails] = useState<Record<string, ScheduleCancellation>>({});
@@ -343,7 +380,7 @@ export default function WeeklySchedulesScreen() {
                 onValueChange={(v) => onToggle(o, v)}
                 disabled={past}
                 trackColor={{ false: colors.error + '88', true: colors.success }}
-                thumbColor={Platform.OS === 'android' ? colors.surface : undefined}
+                thumbColor={colors.switchThumb}
                 accessibilityLabel={`${typeLabel(o.type)} ${whenPhrase(o)}: ${off ? 'não vai acontecer' : 'acontece'}`}
               />
               <Text style={[styles.switchLabel, off && { color: colors.error }]}>{off ? 'Não haverá' : 'Acontece'}</Text>
@@ -380,7 +417,27 @@ export default function WeeklySchedulesScreen() {
           }
         >
           <View style={styles.intro}>
-            {!!communityName && <Text style={styles.community}>{communityName}</Text>}
+            {parishCommunities.length > 1 ? (
+              <SelectModal
+                label="Comunidade"
+                icon="business-outline"
+                selectedValue={communityId ?? undefined}
+                placeholder={communityName || 'Escolha a comunidade'}
+                items={parishCommunities.map((c) => ({ label: c.name, value: c.id }))}
+                onValueChange={(id) => {
+                  if (id === communityId) return;
+                  const next = parishCommunities.find((c) => c.id === id) ?? null;
+                  // Lista da comunidade anterior sai da tela enquanto a nova carrega
+                  setItems([]);
+                  setDetails({});
+                  setError(null);
+                  setLoading(true);
+                  setPicked(next);
+                }}
+              />
+            ) : (
+              !!communityName && <Text style={styles.community}>{communityName}</Text>
+            )}
             <Text style={styles.introText}>
               Desligue o horário que não vai acontecer. Os fiéis veem o aviso no app, com o motivo.
             </Text>
@@ -432,7 +489,7 @@ export default function WeeklySchedulesScreen() {
         >
           <Pressable style={styles.backdrop} onPress={closeSheet} accessibilityLabel="Fechar" />
           {!!sheet && (
-            <View style={styles.sheet}>
+            <View style={[styles.sheet, { paddingBottom: 20 + insets.bottom }]}>
               <View style={styles.handle} />
               {sheet.mode === 'cancel' ? (
                 <>
@@ -513,7 +570,7 @@ export default function WeeklySchedulesScreen() {
                 <TouchableOpacity
                   style={[
                     styles.btn,
-                    { backgroundColor: sheet.mode === 'cancel' ? colors.error : colors.success },
+                    { backgroundColor: sheet.mode === 'cancel' ? colors.errorFill : colors.successFill },
                     sending && { opacity: 0.7 },
                   ]}
                   onPress={confirmSheet}
@@ -521,9 +578,9 @@ export default function WeeklySchedulesScreen() {
                   activeOpacity={0.85}
                 >
                   {sending ? (
-                    <ActivityIndicator size="small" color="#fff" />
+                    <ActivityIndicator size="small" color={colors.onFill} />
                   ) : (
-                    <Text style={[styles.btnText, { color: '#fff' }]}>
+                    <Text style={[styles.btnText, { color: colors.onFill }]}>
                       {sheet.mode === 'cancel' ? 'Avisar os fiéis' : 'Sim, vai acontecer'}
                     </Text>
                   )}
@@ -579,7 +636,7 @@ function createStyles(colors: ThemeColors) {
       borderRadius: 12,
       backgroundColor: colors.primary,
     },
-    retryText: { color: '#fff', fontWeight: '800', fontSize: 15 },
+    retryText: { color: colors.onPrimary, fontWeight: '800', fontSize: 15 },
     empty: { alignItems: 'center', gap: 10, paddingVertical: 48, paddingHorizontal: 24 },
     emptyTitle: { fontSize: 17, fontWeight: '800', color: colors.text, textAlign: 'center' },
     dayBlock: { marginTop: 16 },
@@ -626,7 +683,6 @@ function createStyles(colors: ThemeColors) {
       borderTopRightRadius: 20,
       paddingHorizontal: 18,
       paddingTop: 10,
-      paddingBottom: Platform.OS === 'ios' ? 34 : 20,
     },
     handle: {
       alignSelf: 'center',

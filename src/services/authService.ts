@@ -1,5 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Platform } from 'react-native';
 import api, {
+  USE_MOCK,
   saveTokens,
   saveUser,
   clearTokens,
@@ -10,9 +12,15 @@ import api, {
 } from '../config/api';
 import { clearWriteQueue } from '../utils/offlineQueue';
 import { cancelAllNotifications } from './notificationService';
+import { biometricService } from './biometricService';
 
 /** Último push token registrado por este aparelho (para desligá-lo no logout) */
 const PUSH_TOKEN_KEY = '@parish:push_token';
+
+/** Último login (e-mail ou celular) usado neste aparelho — nunca a senha */
+export const LAST_LOGIN_KEY = '@parish:lastLogin';
+/** Chave antiga (só e-mail), lida uma vez para quem já tinha entrado */
+export const LEGACY_LAST_EMAIL_KEY = '@parish:lastLoginEmail';
 
 /**
  * Dados locais da conta que NÃO podem passar para a próxima pessoa que entrar
@@ -28,15 +36,18 @@ export const clearAccountLocalData = async (): Promise<void> => {
 
 /**
  * Erro com o status HTTP junto (0 = sem resposta do servidor), para a tela
- * escolher a mensagem. Em 429, `retryAfter` traz o Retry-After (segundos).
+ * escolher a mensagem. Em 429, `retryAfter` traz o Retry-After (segundos);
+ * `code` é o código estável do servidor, quando houver (ex.: TWO_FACTOR_LOCKED).
  */
-export type AuthFailure = Error & { status: number; retryAfter?: number };
+export type AuthFailure = Error & { status: number; retryAfter?: number; code?: string };
 const authFailure = (error: any): AuthFailure => {
   const status = Number(error?.response?.status) || 0;
   const retryAfter = status === 429 ? getRetryAfterSeconds(error) : null;
+  const code = error?.response?.data?.code;
   return Object.assign(new Error(getErrorMessage(error)), {
     status,
     ...(retryAfter !== null ? { retryAfter } : {}),
+    ...(typeof code === 'string' && code ? { code } : {}),
   });
 };
 
@@ -166,13 +177,8 @@ export interface UpdateUserData {
 // CONFIGURAÇÃO DE AMBIENTE
 // ============================================
 
-/**
- * Flag para usar mock ou API real
- * Em desenvolvimento, pode ser útil alternar entre mock e API real
- */
-// Mock só em desenvolvimento (__DEV__) — mesma regra de config/api; um build de
+// USE_MOCK vem de config/api: só em desenvolvimento (__DEV__) — um build de
 // produção com a env herdada por engano NUNCA aceita as credenciais fictícias
-const USE_MOCK = __DEV__ && process.env.EXPO_PUBLIC_USE_MOCK === 'true';
 
 // ============================================
 // MOCK DATA (para desenvolvimento sem backend)
@@ -405,6 +411,33 @@ export const authService = {
     }
     // O backend exige a senha atual (R2#25): só o token não basta para apagar a conta
     await api.delete('/users/me', { data: { password } });
+    // A conta não existe mais: a senha guardada para Face ID/digital e o login
+    // salvo saem do aparelho (senão o login ofereceria entrar numa conta apagada).
+    // Os tokens também: o servidor já encerrou as sessões, e o signOut seguinte
+    // não deve chamar a API com eles (o 401 viraria "Sua sessão terminou").
+    await Promise.allSettled([
+      biometricService.disable(),
+      AsyncStorage.multiRemove([LAST_LOGIN_KEY, LEGACY_LAST_EMAIL_KEY]),
+      clearTokens(),
+    ]);
+  },
+
+  /**
+   * Depois de trocar o e-mail ou o celular da conta (Perfil › Meus dados): o
+   * login lembrado na tela de entrada e o da biometria passam para o dado novo,
+   * quando eram o dado que mudou. `password` é a senha que a troca conferiu.
+   * Nunca lança: a troca já deu certo no servidor.
+   */
+  async loginChanged(changed: { email?: string; phone?: string }, password: string): Promise<void> {
+    try {
+      const saved =
+        (await AsyncStorage.getItem(LAST_LOGIN_KEY)) ?? (await AsyncStorage.getItem(LEGACY_LAST_EMAIL_KEY));
+      const next = saved ? (saved.includes('@') ? changed.email : changed.phone) : undefined;
+      if (next) await AsyncStorage.setItem(LAST_LOGIN_KEY, next);
+    } catch {
+      // o login lembrado é só conveniência
+    }
+    await biometricService.updateLogin(changed, password).catch(() => undefined);
   },
 
   /**
@@ -417,7 +450,9 @@ export const authService = {
     }
 
     try {
-      await api.patch('/users/me/push-token', { pushToken });
+      // A plataforma deixa o servidor poupar o iPhone do push do dízimo (TITHE_HIDDEN)
+      const platform = Platform.OS === 'ios' || Platform.OS === 'android' ? Platform.OS : undefined;
+      await api.patch('/users/me/push-token', { pushToken, ...(platform ? { platform } : {}) });
       // Guardado para o logout desligar exatamente este aparelho
       if (pushToken) await AsyncStorage.setItem(PUSH_TOKEN_KEY, pushToken).catch(() => {});
       else await AsyncStorage.removeItem(PUSH_TOKEN_KEY).catch(() => {});

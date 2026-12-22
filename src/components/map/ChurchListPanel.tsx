@@ -99,7 +99,13 @@ export default function ChurchListPanel({
     const skipped = c.nextMasses.find((m) => isCancelled(m) && (!next || m.start < next.start));
     const dist = formatDistance(item.distanceKm);
     return (
-      <TouchableOpacity style={styles.row} activeOpacity={0.8} onPress={() => onPressItem(c)}>
+      <TouchableOpacity
+        style={styles.row}
+        activeOpacity={0.8}
+        onPress={() => onPressItem(c)}
+        accessibilityRole="button"
+        accessibilityHint="Mostra os horários desta igreja"
+      >
         <View
           style={[
             styles.rowIcon,
@@ -145,7 +151,10 @@ export default function ChurchListPanel({
           onPress={() => onToggleFavorite(c.id)}
           hitSlop={10}
           style={{ padding: 4 }}
-          accessibilityLabel={item.favorite ? 'Remover dos favoritos' : 'Adicionar aos favoritos'}
+          accessibilityRole="button"
+          accessibilityState={{ selected: item.favorite }}
+          accessibilityLabel={item.favorite ? `Tirar ${c.name} das igrejas salvas` : `Salvar ${c.name}`}
+          accessibilityHint="Igreja salva fica em dourado no mapa e no topo da lista deste aparelho"
         >
           <FontAwesome5
             name="star"
@@ -163,7 +172,15 @@ export default function ChurchListPanel({
       style={[styles.panel, { height: total, transform: [{ translateY: translate }] }]}
       onLayout={onLayout}
     >
-      <TouchableOpacity style={styles.header} activeOpacity={0.9} onPress={onToggle}>
+      <TouchableOpacity
+        style={styles.header}
+        activeOpacity={0.9}
+        onPress={onToggle}
+        accessibilityRole="button"
+        accessibilityLabel={[title, subtitle].filter(Boolean).join('. ')}
+        accessibilityHint={open ? 'Fecha a lista de igrejas' : 'Abre a lista de igrejas'}
+        accessibilityState={{ expanded: open, busy: loading }}
+      >
         <View style={styles.handle} />
         <View style={styles.headerRow}>
           <View style={{ flex: 1 }}>
@@ -249,7 +266,7 @@ function createStyles(colors: ThemeColors) {
       borderRadius: 6,
       overflow: 'hidden',
     },
-    rowNoMass: { fontSize: 12.5, color: colors.textTertiary, fontStyle: 'italic' },
+    rowNoMass: { fontSize: 12.5, color: colors.textSecondary, fontStyle: 'italic' },
     approxTag: {
       fontSize: 10.5,
       fontWeight: '700',

@@ -1,16 +1,21 @@
 import React from 'react';
 import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Alert } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Stack, useRouter } from 'expo-router';
+import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { FontAwesome5 } from '@expo/vector-icons';
 import CommunitySelector from '../src/components/CommunitySelector';
 import { useColors } from '../src/context/ThemeContext';
 import { useCommunity } from '../src/context/CommunityContext';
 import { addMyCommunity } from '../src/services/memberCommunitiesService';
 
-/** Vincula uma comunidade SECUNDÁRIA (multi-comunidade, Fase 3). */
+/**
+ * Vincula uma comunidade SECUNDÁRIA (multi-comunidade, Fase 3). Aberta da página
+ * pública da comunidade ("Participo desta comunidade") com `?communityId=`, já
+ * vem com diocese, paróquia e comunidade preenchidas.
+ */
 export default function LinkCommunityScreen() {
   const router = useRouter();
+  const { communityId: initialCommunityId } = useLocalSearchParams<{ communityId?: string }>();
   const colors = useColors();
   const { refreshLinks } = useCommunity();
   const styles = createStyles(colors);
@@ -40,6 +45,7 @@ export default function LinkCommunityScreen() {
         <CommunitySelector
           submitLabel="Vincular comunidade"
           requireConsent
+          initialCommunityId={typeof initialCommunityId === 'string' && initialCommunityId ? initialCommunityId : undefined}
           onSubmit={async (communityId) => {
             await addMyCommunity(communityId);
             await refreshLinks();

@@ -25,3 +25,24 @@ export function openDirectionsTo(lat: number, lng: number, name?: string | null)
     Linking.openURL(web).catch(() => Alert.alert('Erro', 'Não foi possível abrir o mapa.'));
   });
 }
+
+/**
+ * Rota pelo ENDEREÇO em texto — para a igreja com pino aproximado (o pino pode
+ * estar no centro da cidade; o app de mapas acha a rua melhor pelo endereço).
+ */
+export function openDirectionsToAddress(address: string) {
+  const query = address.replace(/\s+/g, ' ').trim();
+  if (!query) return;
+  const encoded = encodeURIComponent(query);
+  const web = `https://www.openstreetmap.org/search?query=${encoded}`;
+
+  const url = Platform.select({
+    ios: `maps://?daddr=${encoded}`,
+    android: `geo:0,0?q=${encoded}`,
+    default: web,
+  })!;
+
+  Linking.openURL(url).catch(() => {
+    Linking.openURL(web).catch(() => Alert.alert('Erro', 'Não foi possível abrir o mapa.'));
+  });
+}
