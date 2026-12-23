@@ -639,7 +639,7 @@ export default function CoordinationScheduleDetailScreen() {
           await loadSchedule(true);
           Alert.alert(
             'Rodízio publicado',
-            `${response.created ?? 0} atribuição(ões) criada(s) como pendentes.` +
+            `${(response.created ?? 0) === 1 ? '1 pessoa foi escalada' : `${response.created ?? 0} pessoas foram escaladas`}, aguardando resposta.` +
               (warnings.length > 0 ? `\n\n💍 ${warnings.join('\n💍 ')}` : ''),
           );
         }
@@ -703,7 +703,9 @@ export default function CoordinationScheduleDetailScreen() {
       Alert.alert(
         'Aviso enviado',
         result.notified > 0
-          ? `${result.notified} pessoa(s) da equipe foram notificadas.`
+          ? result.notified === 1
+            ? '1 pessoa da equipe foi avisada.'
+            : `${result.notified} pessoas da equipe foram avisadas.`
           : 'Nenhum membro escalado possui notificações habilitadas.',
       );
     } catch (error) {

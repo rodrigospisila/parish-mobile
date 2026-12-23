@@ -65,14 +65,25 @@ export default function OtpVerifyScreen() {
 
   const handleDigitChange = (index: number, value: string) => {
     if (errorMessage) clearError();
-    // Accept paste of full code
     if (value.length > 1) {
-      const pasted = value.replace(/\D/g, '').slice(0, CODE_LENGTH);
+      const typed = value.replace(/\D/g, '');
+      if (!typed) return;
       const next = [...digits];
-      for (let i = 0; i < CODE_LENGTH; i++) next[i] = pasted[i] ?? '';
+      if (typed.length >= CODE_LENGTH) {
+        // Código inteiro colado (ou preenchido pelo SMS): ocupa todos os quadrados
+        for (let i = 0; i < CODE_LENGTH; i++) next[i] = typed[i];
+        setDigits(next);
+        inputRefs.current[CODE_LENGTH - 1]?.focus();
+        return;
+      }
+      // Dois toques rápidos no mesmo quadrado: segue a partir dele, sem apagar os anteriores
+      let last = index;
+      for (let i = 0; i < typed.length && index + i < CODE_LENGTH; i++) {
+        next[index + i] = typed[i];
+        last = index + i;
+      }
       setDigits(next);
-      const focusIdx = Math.min(pasted.length, CODE_LENGTH - 1);
-      inputRefs.current[focusIdx]?.focus();
+      inputRefs.current[Math.min(last + 1, CODE_LENGTH - 1)]?.focus();
       return;
     }
 

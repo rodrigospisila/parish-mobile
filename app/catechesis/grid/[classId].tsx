@@ -24,7 +24,7 @@ import {
   getAttendanceGrid,
   markSessionAttendance,
 } from '../../../src/services/catechesisService';
-import { ErrorState, Notice } from '../../../src/components/ui';
+import { ErrorState, FONT_SIZE, Notice } from '../../../src/components/ui';
 
 const NAME_WIDTH = 132;
 const CELL_WIDTH = 46;
@@ -78,6 +78,8 @@ export default function AttendanceGridScreen() {
   // ciclo não pode avisar falta à família)
   const [draft, setDraft] = useState<Record<string, CellState>>({});
   const [saving, setSaving] = useState(false);
+  /** Linha das datas: segue a rolagem lateral do corpo da folha */
+  const headerScrollRef = useRef<ScrollView>(null);
 
   const load = useCallback(async () => {
     if (!classId) return;
@@ -264,74 +266,102 @@ export default function AttendanceGridScreen() {
       ) : grid.sessions.length === 0 ? (
         <Text style={styles.emptyText}>Nenhum encontro criado ainda nesta turma.</Text>
       ) : (
-        <ScrollView horizontal showsHorizontalScrollIndicator bounces={false}>
-          <View>
-            {/* Cabeçalho de datas */}
-            <View style={styles.row}>
-              <View style={[styles.nameCell, styles.headCell]}>
-                <Text style={styles.headText}>Catequizando</Text>
-              </View>
-              {grid.sessions.map((session) => (
-                <View key={session.id} style={[styles.cell, styles.headCell]}>
-                  <Text style={styles.headText}>{dateLabel(session.date)}</Text>
-                </View>
-              ))}
-              <View style={[styles.cell, styles.headCell]}>
-                <Text style={styles.headText} accessibilityLabel="Percentual de presença">%</Text>
-              </View>
+        // Coluna de nomes FIXA à esquerda: só as datas rolam para o lado (a linha das
+        // datas acompanha a rolagem do corpo), para não marcar na linha errada
+        <View style={styles.gridArea}>
+          <View style={styles.row}>
+            <View style={[styles.nameCell, styles.headCell]}>
+              <Text style={styles.headText}>Catequizando</Text>
             </View>
-            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 24 }}>
-              {grid.students.map((student) => {
-                let present = 0;
-                let marked = 0;
-                grid.sessions.forEach((session) => {
-                  const state = effectiveState(`${session.id}:${student.enrollmentId}`);
-                  if (state !== 'empty') {
-                    marked += 1;
-                    if (state === 'present' || state === 'late') present += 1;
-                  }
-                });
-                const pct = marked === 0 ? '—' : `${Math.round((present / marked) * 100)}%`;
-                return (
-                  <View key={student.enrollmentId} style={styles.row}>
-                    <View style={styles.nameCell}>
-                      <Text style={styles.nameText} numberOfLines={2}>
-                        {student.member.fullName}
-                      </Text>
-                    </View>
-                    {grid.sessions.map((session) => {
-                      const key = `${session.id}:${student.enrollmentId}`;
-                      const state = effectiveState(key);
-                      const dirty = key in draft;
-                      const visual = cellVisual(state, !!markMap.get(key)?.hasCertificate);
-                      return (
-                        <TouchableOpacity
-                          key={session.id}
-                          style={[styles.cell, { backgroundColor: visual.bg }, dirty && styles.cellDirty]}
-                          activeOpacity={0.6}
-                          disabled={saving}
-                          onPress={() => cycleCell(session.id, student.enrollmentId)}
-                          accessibilityRole="button"
-                          accessibilityLabel={`${student.member.fullName}, ${spokenDate(session.date)}: ${STATE_SPOKEN[state]}${
-                            state === 'justified' && markMap.get(key)?.hasCertificate ? ', com atestado' : ''
-                          }${dirty ? ', não salvo' : ''}`}
-                          accessibilityHint="Toque para mudar"
-                        >
-                          <Text style={[styles.cellText, { color: visual.color }]}>{visual.label}</Text>
-                        </TouchableOpacity>
-                      );
-                    })}
-                    <View style={styles.cell}>
-                      <Text style={styles.pctText} accessibilityLabel={`${student.member.fullName}: presença ${pct === '—' ? 'sem registro' : pct}`}>
-                        {pct}
-                      </Text>
-                    </View>
+            <ScrollView
+              ref={headerScrollRef}
+              horizontal
+              scrollEnabled={false}
+              showsHorizontalScrollIndicator={false}
+              importantForAccessibility="no-hide-descendants"
+              accessibilityElementsHidden
+            >
+              <View style={styles.row}>
+                {grid.sessions.map((session) => (
+                  <View key={session.id} style={[styles.cell, styles.headCell]}>
+                    <Text style={styles.headText}>{dateLabel(session.date)}</Text>
                   </View>
-                );
-              })}
+                ))}
+                <View style={[styles.cell, styles.headCell]}>
+                  <Text style={styles.headText}>%</Text>
+                </View>
+              </View>
             </ScrollView>
           </View>
-        </ScrollView>
+          <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 24 }}>
+            <View style={styles.row}>
+              <View>
+                {grid.students.map((student) => (
+                  <View key={student.enrollmentId} style={styles.nameCell}>
+                    <Text style={styles.nameText} numberOfLines={2}>
+                      {student.member.fullName}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator
+                bounces={false}
+                scrollEventThrottle={16}
+                onScroll={(event) =>
+                  headerScrollRef.current?.scrollTo({ x: event.nativeEvent.contentOffset.x, animated: false })
+                }
+              >
+                <View>
+                  {grid.students.map((student) => {
+                    let present = 0;
+                    let marked = 0;
+                    grid.sessions.forEach((session) => {
+                      const state = effectiveState(`${session.id}:${student.enrollmentId}`);
+                      if (state !== 'empty') {
+                        marked += 1;
+                        if (state === 'present' || state === 'late') present += 1;
+                      }
+                    });
+                    const pct = marked === 0 ? '—' : `${Math.round((present / marked) * 100)}%`;
+                    return (
+                      <View key={student.enrollmentId} style={styles.row}>
+                        {grid.sessions.map((session) => {
+                          const key = `${session.id}:${student.enrollmentId}`;
+                          const state = effectiveState(key);
+                          const dirty = key in draft;
+                          const visual = cellVisual(state, !!markMap.get(key)?.hasCertificate);
+                          return (
+                            <TouchableOpacity
+                              key={session.id}
+                              style={[styles.cell, { backgroundColor: visual.bg }, dirty && styles.cellDirty]}
+                              activeOpacity={0.6}
+                              disabled={saving}
+                              onPress={() => cycleCell(session.id, student.enrollmentId)}
+                              accessibilityRole="button"
+                              accessibilityLabel={`${student.member.fullName}, ${spokenDate(session.date)}: ${STATE_SPOKEN[state]}${
+                                state === 'justified' && markMap.get(key)?.hasCertificate ? ', com atestado' : ''
+                              }${dirty ? ', não salvo' : ''}`}
+                              accessibilityHint="Toque para mudar"
+                            >
+                              <Text style={[styles.cellText, { color: visual.color }]}>{visual.label}</Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                        <View style={styles.cell}>
+                          <Text style={styles.pctText} accessibilityLabel={`${student.member.fullName}: presença ${pct === '—' ? 'sem registro' : pct}`}>
+                            {pct}
+                          </Text>
+                        </View>
+                      </View>
+                    );
+                  })}
+                </View>
+              </ScrollView>
+            </View>
+          </ScrollView>
+        </View>
       )}
 
       {Object.keys(draft).length > 0 && (
@@ -388,27 +418,29 @@ const createStyles = (
     headerBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
     headerTitle: { fontSize: 16, fontWeight: '800', color: colors.text },
     subtitle: {
-      fontSize: 11.5,
+      fontSize: FONT_SIZE.small,
       color: colors.textSecondary,
       paddingHorizontal: 14,
       paddingVertical: 8,
     },
     emptyText: { fontSize: 14, color: colors.textSecondary, textAlign: 'center', marginTop: 32 },
     notice: { marginHorizontal: 14, marginBottom: 8 },
+    gridArea: { flex: 1 },
     row: { flexDirection: 'row' },
     nameCell: {
       width: size.nameWidth,
-      minHeight: size.rowHeight,
+      // Altura igual à das células: nomes e marcações ficam em colunas separadas
+      height: size.rowHeight,
       justifyContent: 'center',
       paddingHorizontal: 8,
       borderBottomWidth: StyleSheet.hairlineWidth,
       borderBottomColor: colors.border,
       backgroundColor: colors.surface,
     },
-    nameText: { fontSize: 12, fontWeight: '600', color: colors.text },
+    nameText: { fontSize: FONT_SIZE.caption, fontWeight: '600', color: colors.text },
     cell: {
       width: size.cellWidth,
-      minHeight: size.rowHeight,
+      height: size.rowHeight,
       alignItems: 'center',
       justifyContent: 'center',
       borderBottomWidth: StyleSheet.hairlineWidth,
@@ -417,11 +449,11 @@ const createStyles = (
       borderLeftColor: colors.border,
     },
     headCell: { backgroundColor: colors.card },
-    headText: { fontSize: 11, fontWeight: '800', color: colors.textSecondary },
-    cellText: { fontSize: 12, fontWeight: '800' },
+    headText: { fontSize: FONT_SIZE.caption, fontWeight: '800', color: colors.textSecondary },
+    cellText: { fontSize: FONT_SIZE.caption, fontWeight: '800' },
     // Alteração em rascunho (não salva): borda azul na célula
     cellDirty: { borderWidth: 1.5, borderColor: colors.primary, borderRadius: 6 },
-    pctText: { fontSize: 11.5, fontWeight: '700', color: colors.textSecondary },
+    pctText: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.textSecondary },
     saveBar: {
       flexDirection: 'row',
       gap: 10,
@@ -451,7 +483,7 @@ const createStyles = (
     },
     saveBtnText: { fontSize: 14.5, fontWeight: '800', color: colors.onPrimary },
     legend: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.caption,
       color: colors.textTertiary,
       textAlign: 'center',
       paddingVertical: 8,

@@ -16,7 +16,7 @@ import { useColors } from '../src/context/ThemeContext';
 import { useCommunity } from '../src/context/CommunityContext';
 import { usePlanLock } from '../src/context/EntitlementsContext';
 import { PlanLockedScreen } from '../src/components/PlanLockedState';
-import { CachedDataNotice, EmptyState, ErrorState, LoadingState, Notice } from '../src/components/ui';
+import { CachedDataNotice, EmptyState, ErrorState, FONT_SIZE, LoadingState, Notice, formatRelativeDate } from '../src/components/ui';
 import {
   ClergyMessage,
   getClergyMessages,
@@ -137,13 +137,7 @@ export default function ClergyMessagesScreen() {
                   <Text style={styles.cardTitle} numberOfLines={expanded ? undefined : 1}>
                     {message.title}
                   </Text>
-                  <Text style={styles.cardDate}>
-                    {new Date(message.publishedAt).toLocaleDateString('pt-BR', {
-                      day: '2-digit',
-                      month: '2-digit',
-                      year: 'numeric',
-                    })}
-                  </Text>
+                  <Text style={styles.cardDate}>{formatRelativeDate(message.publishedAt)}</Text>
                 </View>
                 <Text style={styles.cardMeta} numberOfLines={1}>
                   {message.senderLabel || 'Palavra Pastoral'} · {getAudienceLabel(message)}
@@ -225,8 +219,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     videoText: { fontSize: 14, fontWeight: '700', color: colors.primary },
     cardTop: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 },
     cardTitle: { flex: 1, fontSize: 15.5, fontWeight: '700', color: colors.text },
-    cardDate: { fontSize: 12, color: colors.textTertiary, fontWeight: '600' },
-    cardMeta: { fontSize: 12, color: colors.textSecondary },
+    cardDate: { fontSize: FONT_SIZE.caption, color: colors.textTertiary, fontWeight: '600' },
+    cardMeta: { fontSize: FONT_SIZE.caption, color: colors.textSecondary },
     cardBody: { fontSize: 14, color: colors.text, lineHeight: 21, marginTop: 4 },
-    cardToggle: { fontSize: 12.5, fontWeight: '700', color: colors.primary, marginTop: 6 },
+    cardToggle: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.primary, marginTop: 6 },
   });

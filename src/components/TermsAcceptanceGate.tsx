@@ -19,6 +19,7 @@ import { useColors } from '../context/ThemeContext';
 import { getErrorMessage, onTermsAcceptanceRequired } from '../config/api';
 import { authService } from '../services/authService';
 import { privacyService, TermsStatus } from '../services/privacyService';
+import { useModalAnimation } from '../hooks/useReduceMotion';
 import { AUTH_WEB_URL } from './auth/authPalette';
 import { Button, Checkbox, MIN_TOUCH } from './ui';
 
@@ -43,6 +44,7 @@ export default function TermsAcceptanceGate({
   const styles = createStyles(colors);
   // Android edge-to-edge: o Modal desenha sob as barras do sistema
   const insets = useSafeAreaInsets();
+  const animationType = useModalAnimation('fade');
   const [status, setStatus] = useState<TermsStatus | null>(null);
   /** A consulta do aceite terminou (com ou sem rede) para o usuário atual */
   const [loaded, setLoaded] = useState(false);
@@ -275,7 +277,7 @@ export default function TermsAcceptanceGate({
   );
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={() => undefined}>
+    <Modal visible={visible} transparent animationType={animationType} onRequestClose={() => undefined}>
       <KeyboardAvoidingView style={styles.backdrop} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         {/* Rola com a fonte do sistema bem aumentada: os botões nunca saem da tela */}
         <ScrollView

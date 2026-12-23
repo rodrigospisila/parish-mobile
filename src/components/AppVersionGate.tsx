@@ -3,8 +3,10 @@ import { Alert, AppState, Linking, Platform, ScrollView, StyleSheet, Text, Touch
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Constants from 'expo-constants';
+import { useSegments } from 'expo-router';
 import { FontAwesome5 } from '@expo/vector-icons';
 import { useColors } from '../context/ThemeContext';
+import { FONT_SIZE, MIN_TOUCH } from './ui';
 import type { ThemeColors } from '../constants/Colors';
 import { getAppConfig, loadSupportContact } from '../services/appConfigService';
 import { evaluateAppVersion, type AppVersionStatus } from '../utils/appVersion';
@@ -17,7 +19,7 @@ import { getSupportEmail, supportMailto } from '../config/links';
  * `GET /public/app-config`:
  * - versão instalada < minSupportedVersion → tela "Atualize o Parish" no lugar
  *   do app inteiro, com botão para a loja;
- * - versão instalada < latestVersion → aviso discreto no topo, dispensável
+ * - versão instalada < latestVersion → aviso discreto acima da barra de abas, dispensável
  *   (lembrado por versão no AsyncStorage);
  * - sem resposta / sem campos / versão inválida → nada acontece.
  *
@@ -32,6 +34,8 @@ const DISMISS_KEY_PREFIX = '@parish:updateNotice:dismissed:';
 const RECHECK_AFTER_MS = 6 * 60 * 60_000;
 
 const storeName = Platform.OS === 'ios' ? 'App Store' : 'Google Play';
+/** Altura padrão da barra de abas (sem a área segura de baixo) */
+const TAB_BAR_HEIGHT = 49;
 
 const openStore = (url: string | null) => {
   if (!url) {
@@ -47,6 +51,10 @@ export default function AppVersionGate({ children }: { children: React.ReactNode
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const styles = useMemo(() => createStyles(colors), [colors]);
+  // Aviso de versão nova só nas abas, logo acima da barra: no topo ele cobria
+  // o cabeçalho e o botão Voltar das telas (login, cadastro, Segurança…)
+  const segments = useSegments();
+  const inTabs = segments[0] === '(tabs)' || (segments as string[]).length === 0;
   const [status, setStatus] = useState<AppVersionStatus>({ kind: 'ok' });
   const [noticeDismissed, setNoticeDismissed] = useState(true);
   const lastCheckRef = useRef(0);
@@ -139,8 +147,8 @@ export default function AppVersionGate({ children }: { children: React.ReactNode
   return (
     <View style={styles.fill}>
       {children}
-      {status.kind === 'available' && !noticeDismissed && (
-        <View style={[styles.notice, { top: insets.top + 8 }]} accessibilityRole="alert">
+      {status.kind === 'available' && !noticeDismissed && inTabs && (
+        <View style={[styles.notice, { bottom: insets.bottom + TAB_BAR_HEIGHT + 8 }]} accessibilityRole="alert">
           <FontAwesome5 name="arrow-circle-up" size={16} color={colors.primary} />
           <TouchableOpacity
             style={{ flex: 1 }}
@@ -152,8 +160,13 @@ export default function AppVersionGate({ children }: { children: React.ReactNode
             <Text style={styles.noticeTitle}>Nova versão do Parish ({status.latest})</Text>
             <Text style={styles.noticeText}>Toque para atualizar na {storeName}.</Text>
           </TouchableOpacity>
-          <TouchableOpacity onPress={dismissNotice} hitSlop={12} accessibilityRole="button" accessibilityLabel="Dispensar aviso">
-            <FontAwesome5 name="times" size={15} color={colors.textTertiary} />
+          <TouchableOpacity
+            style={styles.dismissBtn}
+            onPress={dismissNotice}
+            accessibilityRole="button"
+            accessibilityLabel="Dispensar aviso"
+          >
+            <FontAwesome5 name="times" size={16} color={colors.textSecondary} />
           </TouchableOpacity>
         </View>
       )}
@@ -191,7 +204,7 @@ function createStyles(colors: ThemeColors) {
     },
     blockedBtnText: { color: colors.onPrimary, fontSize: 16, fontWeight: '800' },
     blockedHelp: { marginTop: 18, padding: 6 },
-    blockedHelpText: { fontSize: 13, color: colors.textTertiary, textAlign: 'center' },
+    blockedHelpText: { fontSize: 13, color: colors.textSecondary, textAlign: 'center' },
     notice: {
       position: 'absolute',
       left: 12,
@@ -199,7 +212,7 @@ function createStyles(colors: ThemeColors) {
       flexDirection: 'row',
       alignItems: 'center',
       gap: 12,
-      paddingVertical: 10,
+      paddingVertical: 6,
       paddingHorizontal: 14,
       borderRadius: 14,
       backgroundColor: colors.card,
@@ -213,6 +226,7 @@ function createStyles(colors: ThemeColors) {
       zIndex: 1000,
     },
     noticeTitle: { fontSize: 13.5, fontWeight: '800', color: colors.text },
-    noticeText: { fontSize: 12.5, color: colors.textSecondary, marginTop: 1 },
+    noticeText: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 1 },
+    dismissBtn: { minWidth: MIN_TOUCH, minHeight: MIN_TOUCH, alignItems: 'center', justifyContent: 'center', marginRight: -10 },
   });
 }

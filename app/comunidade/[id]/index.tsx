@@ -31,7 +31,7 @@ import {
   getFavoriteMassSchedules,
   removeFavoriteMassSchedule,
 } from '../../../src/services/massScheduleService';
-import { CachedDataNotice, ErrorState, IconButton } from '../../../src/components/ui';
+import { CachedDataNotice, ErrorState, FONT_SIZE, IconButton } from '../../../src/components/ui';
 import { cachedFetch } from '../../../src/utils/offlineCache';
 import { useFocusedInterval } from '../../../src/hooks/useFocusedInterval';
 import { descreverRecorrencia, ehMensal } from '../../../src/utils/recorrencia';
@@ -741,7 +741,7 @@ function createStyles(colors: ThemeColors) {
       alignItems: 'center',
       justifyContent: 'center',
     },
-    actionText: { fontSize: 12.5, fontWeight: '700', color: colors.text },
+    actionText: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.text },
     phoneRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 12 },
     phoneText: { fontSize: 15, fontWeight: '700', color: colors.text },
     section: {
@@ -764,7 +764,7 @@ function createStyles(colors: ThemeColors) {
       paddingVertical: 2,
       borderRadius: 6,
     },
-    offBadgeText: { fontSize: 11.5, fontWeight: '800', color: colors.error },
+    offBadgeText: { fontSize: FONT_SIZE.badge, fontWeight: '800', color: colors.error },
     // "Acontecendo agora": verde + texto (nunca só a cor)
     liveBadge: {
       paddingHorizontal: 7,
@@ -773,7 +773,7 @@ function createStyles(colors: ThemeColors) {
       backgroundColor: colors.success + '1F',
     },
     liveBadgeLine: { alignSelf: 'flex-start', marginTop: 4 },
-    liveBadgeText: { fontSize: 11.5, fontWeight: '800', color: colors.success },
+    liveBadgeText: { fontSize: FONT_SIZE.badge, fontWeight: '800', color: colors.success },
     offReason: { fontSize: 13, color: colors.textSecondary, marginLeft: 16, marginTop: 2 },
     alertBox: {
       flexDirection: 'row',
@@ -787,10 +787,10 @@ function createStyles(colors: ThemeColors) {
       marginBottom: 10,
     },
     alertText: { fontSize: 15, fontWeight: '700', color: colors.text, lineHeight: 21 },
-    suspLine: { fontSize: 12.5, color: colors.error, marginTop: 2, fontWeight: '600' },
+    suspLine: { fontSize: FONT_SIZE.caption, color: colors.error, marginTop: 2, fontWeight: '600' },
     dot: { width: 8, height: 8, borderRadius: 4 },
     nextText: { fontSize: 14, fontWeight: '600', color: colors.text },
-    nextType: { fontSize: 12.5, color: colors.textSecondary },
+    nextType: { fontSize: FONT_SIZE.caption, color: colors.textSecondary },
     dayBlock: {
       paddingVertical: 8,
       borderTopWidth: StyleSheet.hairlineWidth,
@@ -813,7 +813,7 @@ function createStyles(colors: ThemeColors) {
       borderColor: colors.inputBorder,
     },
     timeChipOn: { borderColor: colors.primary, backgroundColor: colors.primary + '14' },
-    note: { fontSize: 12.5, color: colors.textSecondary, marginTop: 1 },
+    note: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 1 },
     address: { fontSize: 14, color: colors.text, lineHeight: 20 },
     geoBadge: {
       flexDirection: 'row',
@@ -824,7 +824,7 @@ function createStyles(colors: ThemeColors) {
       paddingVertical: 8,
       borderRadius: 10,
     },
-    geoText: { flex: 1, fontSize: 12.5, fontWeight: '700' },
+    geoText: { flex: 1, fontSize: FONT_SIZE.caption, fontWeight: '700' },
     geoBadgeActions: { marginTop: 14 },
     joinBtn: {
       marginTop: 16,
@@ -873,6 +873,6 @@ function createStyles(colors: ThemeColors) {
       borderColor: colors.primary,
     },
     suggestText: { fontSize: 15, fontWeight: '800', color: colors.primary },
-    suggestHint: { fontSize: 12.5, color: colors.textSecondary, textAlign: 'center', marginTop: 8 },
+    suggestHint: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, textAlign: 'center', marginTop: 8 },
   });
 }

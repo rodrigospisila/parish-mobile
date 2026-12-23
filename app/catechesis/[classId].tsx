@@ -53,7 +53,9 @@ import {
   UploadSource,
 } from '../../src/services/catechesisService';
 import { holidayLabel, isoToBr, maskBrDate, parseBrDate } from '../../src/utils/holidays';
-import { ChoiceSheet, ErrorState, Notice } from '../../src/components/ui';
+import { ChoiceSheet, ErrorState, FONT_SIZE, Notice, formatBRL } from '../../src/components/ui';
+import { useModalAnimation } from '../../src/hooks/useReduceMotion';
+import { countLabel } from '../../src/types';
 
 const WEEKDAYS = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
 
@@ -107,6 +109,9 @@ export default function CatechesisClassScreen() {
   // Dentro de <Modal> o SafeAreaView não recebe os insets nativos (árvore
   // separada) — o header colidia com a status bar; o hook resolve.
   const insets = useSafeAreaInsets();
+  // Modais respeitam "Reduzir movimento" do celular
+  const slideAnimation = useModalAnimation();
+  const fadeAnimation = useModalAnimation('fade');
 
   const [report, setReport] = useState<CatechesisClassReport | null>(null);
   const [sessions, setSessions] = useState<CatechesisSessionSummary[]>([]);
@@ -239,7 +244,7 @@ export default function CatechesisClassScreen() {
         enrollmentIds,
       });
       setShowBatch(false);
-      Alert.alert('Parecer salvo ✓', `${result.saved} catequizando(s) — as famílias foram avisadas.`);
+      Alert.alert('Parecer salvo ✓', `${countLabel(result.saved, 'catequizando', 'catequizandos')} — as famílias foram avisadas.`);
     } catch (error: any) {
       Alert.alert('Erro', error?.message ?? 'Não foi possível salvar.');
     } finally {
@@ -391,7 +396,7 @@ export default function CatechesisClassScreen() {
       Alert.alert(
         result.notified > 0 ? 'Aviso enviado ✓' : 'Sem destinatários',
         result.notified > 0
-          ? `Enviado para ${result.notified} conta(s) da família.`
+          ? `Enviado para ${countLabel(result.notified, 'conta', 'contas')} da família.`
           : 'A família não tem conta no app para receber o aviso.',
       );
     } catch (error: any) {
@@ -442,7 +447,7 @@ export default function CatechesisClassScreen() {
           {session.marked === 0
             ? 'Chamada não realizada'
             : `${session.present}/${session.marked} presentes${
-                session.late ? ` · ${session.late} atrasado(s)` : ''
+                session.late ? ` · ${countLabel(session.late, 'atrasado', 'atrasados')}` : ''
               }`}
         </Text>
       </View>
@@ -483,13 +488,16 @@ export default function CatechesisClassScreen() {
 
   /** Atestado: matrícula cuja falta recebe o arquivo (abre a escolha da origem) */
   const [certFor, setCertFor] = useState<string | null>(null);
+  /** Matrícula cujo atestado está sendo enviado (trava o toque duplo) */
+  const [certUploading, setCertUploading] = useState<string | null>(null);
 
   /** Anexa o atestado à falta (grava na hora — a falta vira justificada). */
   const attachCertificate = async (enrollmentId: string, source: UploadSource) => {
-    if (!attendance) return;
+    if (!attendance || certUploading) return;
     const sessionId = attendance.sessionId;
     const asset = await pickUploadAsset(source, 'atestado');
     if (!asset) return;
+    setCertUploading(enrollmentId);
     try {
       await attachAbsenceCertificate(sessionId, enrollmentId, asset);
       setCertAttached((prev) => ({ ...prev, [enrollmentId]: true }));
@@ -499,6 +507,8 @@ export default function CatechesisClassScreen() {
       Alert.alert('Atestado anexado', 'A falta ficou registrada como justificada.');
     } catch (error: any) {
       Alert.alert('Não anexado', error?.message ?? 'Tente novamente.');
+    } finally {
+      setCertUploading(null);
     }
   };
 
@@ -579,7 +589,7 @@ export default function CatechesisClassScreen() {
       await load(true);
       Alert.alert(
         'Agenda criada',
-        `${result.created} encontro(s) criado(s)${result.skipped ? ` (${result.skipped} já existiam)` : ''} — as famílias receberam um único aviso-resumo.`,
+        `${result.created === 1 ? '1 encontro criado' : `${result.created} encontros criados`}${result.skipped ? ` (${result.skipped === 1 ? '1 já existia' : `${result.skipped} já existiam`})` : ''} — as famílias receberam um único aviso-resumo.`,
       );
     } catch (error: any) {
       Alert.alert('Agenda', error?.message ?? 'Não foi possível gerar a agenda.');
@@ -628,7 +638,7 @@ export default function CatechesisClassScreen() {
       const result = await updateClassSessionTopics(classId, items);
       setShowTopics(false);
       await load(true);
-      Alert.alert('Temas salvos', `${result.updated} encontro(s) atualizado(s).`);
+      Alert.alert('Temas salvos', result.updated === 1 ? '1 encontro atualizado.' : `${result.updated} encontros atualizados.`);
     } catch (error: any) {
       Alert.alert('Planejar temas', error?.message ?? 'Não foi possível salvar os temas.');
     } finally {
@@ -725,7 +735,7 @@ export default function CatechesisClassScreen() {
       Alert.alert(
         result.notified > 0 ? 'Aviso enviado ✓' : 'Sem destinatários',
         result.notified > 0
-          ? `Enviado para ${result.notified} conta(s) (catequizandos e responsáveis com app).`
+          ? `Enviado para ${countLabel(result.notified, 'conta', 'contas')} (catequizandos e responsáveis com app).`
           : 'Nenhuma família desta turma tem conta no app para receber o aviso.',
       );
     } catch (error: any) {
@@ -915,7 +925,7 @@ export default function CatechesisClassScreen() {
                       onPress={() => router.push(`/catechesis/chat/${student.enrollmentId}` as never)}
                       accessibilityRole="button"
                       accessibilityLabel={`Conversa com a família de ${student.member.fullName}${
-                        student.unreadMessages ? `, ${student.unreadMessages} não lida(s)` : ''
+                        student.unreadMessages ? `, ${countLabel(student.unreadMessages, 'mensagem não lida', 'mensagens não lidas')}` : ''
                       }`}
                     >
                       <FontAwesome5
@@ -924,7 +934,7 @@ export default function CatechesisClassScreen() {
                         color={student.unreadMessages ? colors.primary : colors.textSecondary}
                       />
                       {student.unreadMessages ? (
-                        <Text style={{ fontSize: 11, fontWeight: '800', color: colors.primary }}>{student.unreadMessages}</Text>
+                        <Text style={{ fontSize: FONT_SIZE.badge, fontWeight: '800', color: colors.primary }}>{student.unreadMessages}</Text>
                       ) : null}
                     </TouchableOpacity>
                     <TouchableOpacity
@@ -1111,7 +1121,9 @@ export default function CatechesisClassScreen() {
                   ) : null}
                   {(student.submittedDocs ?? 0) > 0 ? (
                     <Text style={styles.studentPending} numberOfLines={1}>
-                      {student.submittedDocs} documento(s) aguardando conferência (web)
+                      {student.submittedDocs === 1
+                        ? '1 documento aguardando conferência (no painel web)'
+                        : `${student.submittedDocs} documentos aguardando conferência (no painel web)`}
                     </Text>
                   ) : null}
                 </View>
@@ -1135,7 +1147,7 @@ export default function CatechesisClassScreen() {
                     color={student.unreadMessages ? colors.primary : colors.textSecondary}
                   />
                   {student.unreadMessages ? (
-                    <Text style={{ fontSize: 11, fontWeight: '800', color: colors.primary }}>{student.unreadMessages}</Text>
+                    <Text style={{ fontSize: FONT_SIZE.badge, fontWeight: '800', color: colors.primary }}>{student.unreadMessages}</Text>
                   ) : null}
                 </TouchableOpacity>
                 <Text
@@ -1155,7 +1167,7 @@ export default function CatechesisClassScreen() {
       </ScrollView>
 
       {/* Gerar agenda */}
-      <Modal visible={showAgenda} animationType="slide" onRequestClose={() => setShowAgenda(false)}>
+      <Modal visible={showAgenda} animationType={slideAnimation} onRequestClose={() => setShowAgenda(false)}>
         <View style={[styles.safe, { paddingTop: insets.top }]}>
           <View style={styles.header}>
             <TouchableOpacity accessibilityRole="button" accessibilityLabel="Fechar" style={styles.headerBtn} onPress={() => setShowAgenda(false)} hitSlop={10}>
@@ -1250,7 +1262,7 @@ export default function CatechesisClassScreen() {
                   <Text style={styles.primaryBtnText}>
                     {generatingAgenda
                       ? 'Criando...'
-                      : `Criar ${Object.values(agendaDates).filter(Boolean).length} encontro(s)`}
+                      : `Criar ${countLabel(Object.values(agendaDates).filter(Boolean).length, 'encontro', 'encontros')}`}
                   </Text>
                 </TouchableOpacity>
               </>
@@ -1261,7 +1273,7 @@ export default function CatechesisClassScreen() {
       </Modal>
 
       {/* Planejar temas */}
-      <Modal visible={showTopics} animationType="slide" onRequestClose={() => setShowTopics(false)}>
+      <Modal visible={showTopics} animationType={slideAnimation} onRequestClose={() => setShowTopics(false)}>
         <View style={[styles.safe, { paddingTop: insets.top }]}>
           <View style={styles.header}>
             <TouchableOpacity accessibilityRole="button" accessibilityLabel="Fechar" style={styles.headerBtn} onPress={() => setShowTopics(false)} hitSlop={10}>
@@ -1311,7 +1323,7 @@ export default function CatechesisClassScreen() {
       </Modal>
 
       {/* Avisos enviados */}
-      <Modal visible={showNotices} animationType="slide" onRequestClose={() => setShowNotices(false)}>
+      <Modal visible={showNotices} animationType={slideAnimation} onRequestClose={() => setShowNotices(false)}>
         <View style={[styles.safe, { paddingTop: insets.top }]}>
           <View style={styles.header}>
             <TouchableOpacity accessibilityRole="button" accessibilityLabel="Fechar" style={styles.headerBtn} onPress={() => setShowNotices(false)} hitSlop={10}>
@@ -1353,7 +1365,7 @@ export default function CatechesisClassScreen() {
       </Modal>
 
       {/* Novo encontro */}
-      <Modal visible={showNewSession} transparent animationType="fade" onRequestClose={() => setShowNewSession(false)}>
+      <Modal visible={showNewSession} transparent animationType={fadeAnimation} onRequestClose={() => setShowNewSession(false)}>
         <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <Pressable style={styles.modalOverlay} onPress={() => setShowNewSession(false)}>
             <Pressable style={styles.modalCard} onPress={() => {}}>
@@ -1391,7 +1403,7 @@ export default function CatechesisClassScreen() {
       </Modal>
 
       {/* Aviso às famílias */}
-      <Modal visible={showNotify} transparent animationType="fade" onRequestClose={() => setShowNotify(false)}>
+      <Modal visible={showNotify} transparent animationType={fadeAnimation} onRequestClose={() => setShowNotify(false)}>
         <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <Pressable style={styles.modalOverlay} onPress={() => setShowNotify(false)}>
             <Pressable style={styles.modalCard} onPress={() => {}}>
@@ -1421,7 +1433,7 @@ export default function CatechesisClassScreen() {
       </Modal>
 
       {/* Recusar com motivo */}
-      <Modal visible={!!rejectTarget} transparent animationType="fade" onRequestClose={() => setRejectTarget(null)}>
+      <Modal visible={!!rejectTarget} transparent animationType={fadeAnimation} onRequestClose={() => setRejectTarget(null)}>
         <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <Pressable style={styles.modalOverlay} onPress={() => setRejectTarget(null)}>
             <Pressable style={styles.modalCard} onPress={() => {}}>
@@ -1456,7 +1468,7 @@ export default function CatechesisClassScreen() {
       </Modal>
 
       {/* Aviso a UMA família */}
-      <Modal visible={!!noticeTarget} transparent animationType="fade" onRequestClose={() => setNoticeTarget(null)}>
+      <Modal visible={!!noticeTarget} transparent animationType={fadeAnimation} onRequestClose={() => setNoticeTarget(null)}>
         <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <Pressable style={styles.modalOverlay} onPress={() => setNoticeTarget(null)}>
             <Pressable style={styles.modalCard} onPress={() => {}}>
@@ -1485,7 +1497,7 @@ export default function CatechesisClassScreen() {
       </Modal>
 
       {/* Taxas (leitura) */}
-      <Modal visible={!!feesView} transparent animationType="fade" onRequestClose={() => setFeesView(null)}>
+      <Modal visible={!!feesView} transparent animationType={fadeAnimation} onRequestClose={() => setFeesView(null)}>
         <Pressable style={styles.modalOverlay} onPress={() => setFeesView(null)}>
           <Pressable style={styles.modalCard} onPress={() => {}}>
             <Text style={styles.modalTitle} accessibilityRole="header">Taxas da turma</Text>
@@ -1493,13 +1505,13 @@ export default function CatechesisClassScreen() {
               {(feesView ?? []).map((fee) => (
                 <View key={fee.id} style={{ marginBottom: 14 }}>
                   <Text style={styles.sessionDate}>
-                    {fee.description} · R$ {fee.amount.toFixed(2).replace('.', ',')}
+                    {fee.description} · {formatBRL(fee.amount)}
                   </Text>
                   <Text style={styles.sessionMeta}>
-                    Arrecadado R$ {fee.collected.toFixed(2).replace('.', ',')} · {fee.paidCount} pago(s) ·{' '}
-                    {fee.waivedCount} isento(s) · {fee.pendingCount} pendente(s)
+                    Arrecadado {formatBRL(fee.collected)} · {countLabel(fee.paidCount, 'pago', 'pagos')} ·{' '}
+                    {countLabel(fee.waivedCount, 'isento', 'isentos')} · {countLabel(fee.pendingCount, 'pendente', 'pendentes')}
                     {(fee.othersCount ?? 0) > 0
-                      ? ` · +R$ ${(fee.othersCollected ?? 0).toFixed(2).replace('.', ',')} de quem saiu da turma`
+                      ? ` · +${formatBRL(fee.othersCollected ?? 0)} de quem saiu da turma`
                       : ''}
                   </Text>
                   {fee.students.map((student) => (
@@ -1507,7 +1519,7 @@ export default function CatechesisClassScreen() {
                       <Text style={styles.attendanceDateLike}>{student.fullName}</Text>
                       <Text
                         style={{
-                          fontSize: 12.5,
+                          fontSize: FONT_SIZE.caption,
                           fontWeight: '800',
                           color:
                             student.status === 'PAID'
@@ -1533,7 +1545,7 @@ export default function CatechesisClassScreen() {
       </Modal>
 
       {/* Parecer em lote */}
-      <Modal visible={showBatch} animationType="slide" onRequestClose={() => setShowBatch(false)}>
+      <Modal visible={showBatch} animationType={slideAnimation} onRequestClose={() => setShowBatch(false)}>
         <View style={[styles.safe, { paddingTop: insets.top }]}>
           <View style={styles.header}>
             <TouchableOpacity accessibilityRole="button" accessibilityLabel="Fechar" style={styles.headerBtn} onPress={() => setShowBatch(false)} hitSlop={10}>
@@ -1621,7 +1633,7 @@ export default function CatechesisClassScreen() {
               <Text style={styles.primaryBtnText}>
                 {savingBatch
                   ? 'Salvando...'
-                  : `Salvar para ${Object.values(batchSelected).filter(Boolean).length} catequizando(s)`}
+                  : `Salvar para ${countLabel(Object.values(batchSelected).filter(Boolean).length, 'catequizando', 'catequizandos')}`}
               </Text>
             </TouchableOpacity>
           </ScrollView>
@@ -1631,7 +1643,7 @@ export default function CatechesisClassScreen() {
       {/* Parecer por período */}
       <Modal
         visible={!!assessTarget}
-        animationType="slide"
+        animationType={slideAnimation}
         onRequestClose={() => setAssessTarget(null)}
       >
         <View style={[styles.safe, { paddingTop: insets.top }]}>
@@ -1720,7 +1732,7 @@ export default function CatechesisClassScreen() {
       {/* Chamada */}
       <Modal
         visible={!!attendance}
-        animationType="slide"
+        animationType={slideAnimation}
         onRequestClose={closeAttendance}
       >
         <View style={[styles.safe, { paddingTop: insets.top }]}>
@@ -1787,15 +1799,27 @@ export default function CatechesisClassScreen() {
                   </TouchableOpacity>
                   {mark === 'justified' && (
                     <TouchableOpacity
-                      style={styles.callClip}
+                      style={[styles.callClip, !!certUploading && certUploading !== student.enrollmentId && { opacity: 0.5 }]}
                       hitSlop={8}
+                      disabled={!!certUploading}
                       onPress={() => setCertFor(student.enrollmentId)}
                       accessibilityRole="button"
-                      accessibilityLabel={hasCert ? `Atestado de ${name} anexado. Trocar o arquivo` : `Anexar atestado de ${name}`}
+                      accessibilityState={{ busy: certUploading === student.enrollmentId, disabled: !!certUploading }}
+                      accessibilityLabel={
+                        certUploading === student.enrollmentId
+                          ? `Enviando o atestado de ${name}`
+                          : hasCert
+                            ? `Atestado de ${name} anexado. Trocar o arquivo`
+                            : `Anexar atestado de ${name}`
+                      }
                     >
-                      <FontAwesome5 name="paperclip" size={13} color={hasCert ? colors.primary : colors.textSecondary} />
+                      {certUploading === student.enrollmentId ? (
+                        <ActivityIndicator size="small" color={colors.primary} />
+                      ) : (
+                        <FontAwesome5 name="paperclip" size={13} color={hasCert ? colors.primary : colors.textSecondary} />
+                      )}
                       <Text style={[styles.callClipText, hasCert && { color: colors.primary }]}>
-                        {hasCert ? 'atestado anexado' : 'atestado'}
+                        {certUploading === student.enrollmentId ? 'Enviando…' : hasCert ? 'atestado anexado' : 'atestado'}
                       </Text>
                     </TouchableOpacity>
                   )}
@@ -1852,7 +1876,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     headerBtn: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
     headerTitle: { fontSize: 17, fontWeight: '800', color: colors.text },
-    headerSub: { fontSize: 11.5, color: colors.textSecondary },
+    headerSub: { fontSize: FONT_SIZE.caption, color: colors.textSecondary },
     scroll: { padding: 16, paddingBottom: 40 },
     subtitle: { fontSize: 13, color: colors.textSecondary, marginBottom: 12 },
 
@@ -1880,8 +1904,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginTop: -8,
       marginBottom: 16,
     },
-    teamText: { flex: 1, fontSize: 12.5, color: colors.textSecondary, lineHeight: 18 },
-    kpiLabel: { fontSize: 11, color: colors.textSecondary, marginTop: 2, textTransform: 'uppercase' },
+    teamText: { flex: 1, fontSize: FONT_SIZE.caption, color: colors.textSecondary, lineHeight: 18 },
+    kpiLabel: { fontSize: FONT_SIZE.badge, color: colors.textSecondary, marginTop: 2, textTransform: 'uppercase' },
 
     sectionHead: {
       flexDirection: 'row',
@@ -1901,7 +1925,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingVertical: 7,
       minHeight: 44,
     },
-    newBtnText: { color: colors.onPrimary, fontSize: 12.5, fontWeight: '700' },
+    newBtnText: { color: colors.onPrimary, fontSize: FONT_SIZE.caption, fontWeight: '700' },
     emptyLine: { fontSize: 13, color: colors.textSecondary, fontStyle: 'italic', marginBottom: 8 },
 
     sessionCard: {
@@ -1917,7 +1941,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     sessionDate: { fontSize: 14, fontWeight: '700', color: colors.text },
     groupLabel: {
-      fontSize: 11.5,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '800',
       color: colors.textTertiary,
       textTransform: 'uppercase',
@@ -1939,7 +1963,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginTop: 2,
     },
     showAllText: { fontSize: 13, fontWeight: '700', color: colors.textSecondary },
-    sessionMeta: { fontSize: 12.5, color: colors.textSecondary, marginTop: 2 },
+    sessionMeta: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 2 },
 
     pendingCard: {
       flexDirection: 'row',
@@ -1977,7 +2001,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderBottomColor: colors.border,
     },
     studentName: { fontSize: 14.5, color: colors.text, fontWeight: '600' },
-    studentPending: { fontSize: 12, color: colors.warning, marginTop: 1 },
+    studentPending: { fontSize: FONT_SIZE.caption, color: colors.warning, marginTop: 1 },
     studentRate: { fontSize: 14, fontWeight: '700', color: colors.textSecondary },
 
     modalOverlay: {
@@ -1993,7 +2017,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       gap: 6,
     },
     modalTitle: { fontSize: 17, fontWeight: '800', color: colors.text, marginBottom: 6 },
-    fieldLabel: { fontSize: 12.5, fontWeight: '700', color: colors.textSecondary, marginTop: 6 },
+    fieldLabel: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.textSecondary, marginTop: 6 },
     input: {
       borderWidth: 1,
       borderColor: colors.inputBorder,
@@ -2048,7 +2072,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       justifyContent: 'center',
     },
     ratingChipSelected: { backgroundColor: colors.primary, borderColor: colors.primary },
-    ratingChipText: { fontSize: 12.5, fontWeight: '700', color: colors.textSecondary },
+    ratingChipText: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.textSecondary },
 
     callRow: {
       flexDirection: 'row',
@@ -2073,7 +2097,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     callRowSplit: { paddingVertical: 0 },
     callToggle: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 13 },
     callClip: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 4, minHeight: 44 },
-    callClipText: { fontSize: 11.5, fontWeight: '700', color: colors.textSecondary },
+    callClipText: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.textSecondary },
     gridBtn: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -2101,7 +2125,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingVertical: 7,
       minHeight: 44,
     },
-    toolChipText: { fontSize: 12.5, fontWeight: '700', color: colors.text },
+    toolChipText: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.text },
     topicRow: {
       backgroundColor: colors.card,
       borderWidth: 1,
@@ -2112,7 +2136,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       gap: 6,
     },
     topicRowNext: { borderColor: colors.primary, borderWidth: 1.5 },
-    topicDate: { fontSize: 12.5, fontWeight: '800', color: colors.textSecondary },
+    topicDate: { fontSize: FONT_SIZE.caption, fontWeight: '800', color: colors.textSecondary },
     topicInput: {
       borderWidth: 1,
       borderColor: colors.inputBorder,
@@ -2133,7 +2157,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       gap: 4,
     },
     noticeTitle: { flex: 1, fontSize: 14, fontWeight: '800', color: colors.text },
-    noticeMeta: { fontSize: 11.5, color: colors.textTertiary, fontWeight: '600' },
+    noticeMeta: { fontSize: FONT_SIZE.caption, color: colors.textTertiary, fontWeight: '600' },
     noticeBody: { fontSize: 13.5, color: colors.textSecondary, lineHeight: 19 },
-    noticeKind: { alignSelf: 'flex-start', fontSize: 11, fontWeight: '700', color: colors.primary, marginTop: 2 },
+    noticeKind: { alignSelf: 'flex-start', fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.primary, marginTop: 2 },
   });

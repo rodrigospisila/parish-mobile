@@ -173,6 +173,9 @@ export const Colors = {
   },
 };
 
+/** Fundo da abertura (splash do app.json) — usado enquanto o tema ainda não carregou */
+export const SPLASH_BACKGROUND = '#0B1C2C';
+
 const DARK_TEXT = '#151A20';
 const LIGHT_TEXT = '#FFFFFF';
 

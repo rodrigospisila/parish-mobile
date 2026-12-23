@@ -11,7 +11,8 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useColors } from '../context/ThemeContext';
-import { IconButton } from './ui';
+import { useModalAnimation } from '../hooks/useReduceMotion';
+import { FONT_SIZE, IconButton } from './ui';
 
 /** Busca sem acento e sem caixa: "sao jose" acha "São José" */
 const fold = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
@@ -44,6 +45,7 @@ const SelectModal: React.FC<SelectModalProps> = ({
   const colors = useColors();
   // Android edge-to-edge: o Modal desenha sob a barra de status e a de navegação
   const insets = useSafeAreaInsets();
+  const animationType = useModalAnimation();
   const [modalVisible, setModalVisible] = useState(false);
   const [query, setQuery] = useState('');
 
@@ -97,7 +99,7 @@ const SelectModal: React.FC<SelectModalProps> = ({
       </TouchableOpacity>
 
       <Modal
-        animationType="slide"
+        animationType={animationType}
         transparent={false}
         visible={modalVisible}
         onRequestClose={() => setModalVisible(false)}
@@ -229,8 +231,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       color: colors.text,
     },
     modalSubtitle: {
-      fontSize: 12.5,
-      color: colors.textTertiary,
+      fontSize: FONT_SIZE.caption,
+      color: colors.textSecondary,
       marginTop: 2,
     },
     searchBox: {

@@ -35,6 +35,8 @@ import {
 } from '../src/services/massScheduleService';
 import { TerritoryCommunity, getCommunityAncestors, listCommunities } from '../src/services/churchService';
 import SelectModal from '../src/components/SelectModal';
+import { FONT_SIZE } from '../src/components/ui';
+import { useModalAnimation } from '../src/hooks/useReduceMotion';
 import { parseLocal, typeLabel } from '../src/components/map/format';
 import { chaveDaquiA } from '../src/utils/suspensoes';
 import { aoVivo, intervalo } from '../src/utils/aoVivo';
@@ -120,6 +122,7 @@ export default function WeeklySchedulesScreen() {
   const colors = useColors();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
+  const sheetAnimation = useModalAnimation();
   const router = useRouter();
   const { user } = useAuth();
   const { activeCommunityId, activeCommunityName } = useCommunity();
@@ -482,7 +485,7 @@ export default function WeeklySchedulesScreen() {
       )}
 
       {/* Folha: suspender (motivo) ou reativar (confirmação) */}
-      <Modal visible={!!sheet} transparent animationType="slide" onRequestClose={closeSheet}>
+      <Modal visible={!!sheet} transparent animationType={sheetAnimation} onRequestClose={closeSheet}>
         <KeyboardAvoidingView
           style={{ flex: 1 }}
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -675,7 +678,7 @@ function createStyles(colors: ThemeColors) {
     whoText: { fontSize: 13, color: colors.textSecondary, marginTop: 2 },
     pastText: { fontSize: 13, color: colors.textTertiary, marginTop: 2 },
     switchBox: { minWidth: 72, minHeight: 44, alignItems: 'center', justifyContent: 'center', gap: 2 },
-    switchLabel: { fontSize: 11.5, fontWeight: '700', color: colors.textSecondary },
+    switchLabel: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.textSecondary },
     backdrop: { flex: 1, backgroundColor: colors.overlay },
     sheet: {
       backgroundColor: colors.modalBackground,
@@ -722,7 +725,7 @@ function createStyles(colors: ThemeColors) {
       color: colors.text,
       textAlignVertical: 'top',
     },
-    counter: { alignSelf: 'flex-end', fontSize: 12, color: colors.textTertiary, marginTop: 4 },
+    counter: { alignSelf: 'flex-end', fontSize: FONT_SIZE.caption, color: colors.textTertiary, marginTop: 4 },
     preview: { fontSize: 14, color: colors.textSecondary, marginTop: 6, fontStyle: 'italic', lineHeight: 20 },
     sheetActions: { flexDirection: 'row', gap: 10, marginTop: 18 },
     btn: {

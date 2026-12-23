@@ -1,7 +1,9 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import axios from 'axios';
 import { Platform } from 'react-native';
 import api, {
   USE_MOCK,
+  getDeviceHeaders,
   saveTokens,
   saveUser,
   clearTokens,
@@ -49,6 +51,45 @@ const authFailure = (error: any): AuthFailure => {
     ...(retryAfter !== null ? { retryAfter } : {}),
     ...(typeof code === 'string' && code ? { code } : {}),
   });
+};
+
+/** Prazo de cada chamada do aviso de saída (o padrão da API é 30 s) */
+const LOGOUT_TIMEOUT_MS = 8000;
+
+/**
+ * Encerra no servidor a sessão deste aparelho e desliga o push dele, com os
+ * tokens lidos antes de apagá-los. Vai fora da instância `api`: o interceptor
+ * não teria mais token para anexar e um 401 viraria "sessão terminou". Access
+ * token vencido: renova uma vez com o refresh e repete.
+ */
+const notifyServerLogout = async (
+  accessToken: string,
+  refreshToken: string | null,
+  pushToken: string | null,
+): Promise<void> => {
+  const baseURL = api.defaults.baseURL;
+  const deviceHeaders = await getDeviceHeaders();
+  const post = (token: string, currentRefresh: string | null) =>
+    axios.post(
+      `${baseURL}/auth/logout`,
+      { ...(currentRefresh ? { refreshToken: currentRefresh } : {}), ...(pushToken ? { pushToken } : {}) },
+      { headers: { ...deviceHeaders, Authorization: `Bearer ${token}` }, timeout: LOGOUT_TIMEOUT_MS },
+    );
+
+  try {
+    await post(accessToken, refreshToken);
+    return;
+  } catch (error) {
+    if (!refreshToken || !axios.isAxiosError(error) || error.response?.status !== 401) return;
+  }
+  const refreshed = await axios.post(
+    `${baseURL}/auth/refresh`,
+    { refreshToken },
+    { headers: deviceHeaders, timeout: LOGOUT_TIMEOUT_MS },
+  );
+  const { accessToken: freshAccess, refreshToken: freshRefresh } = refreshed.data ?? {};
+  if (typeof freshAccess !== 'string' || !freshAccess) return;
+  await post(freshAccess, typeof freshRefresh === 'string' && freshRefresh ? freshRefresh : refreshToken);
 };
 
 // ============================================
@@ -184,12 +225,13 @@ export interface UpdateUserData {
 // MOCK DATA (para desenvolvimento sem backend)
 // ============================================
 
+// Contas fictícias (domínio .test reservado): não correspondem a ninguém real
 const mockUsers: Record<string, { user: User; password: string }> = {
-  'adm@santarita.com.br': {
-    password: '12345678',
+  'coordenador@exemplo.test': {
+    password: 'senha-ficticia',
     user: {
       id: 'mock-user-1',
-      email: 'adm@santarita.com.br',
+      email: 'coordenador@exemplo.test',
       name: 'Administrador',
       phone: '11999999999',
       role: 'COMMUNITY_COORDINATOR',
@@ -198,11 +240,11 @@ const mockUsers: Record<string, { user: User; password: string }> = {
       createdAt: new Date().toISOString(),
     },
   },
-  'user@test.com': {
-    password: '12345678',
+  'fiel@exemplo.test': {
+    password: 'senha-ficticia',
     user: {
       id: 'mock-user-2',
-      email: 'user@test.com',
+      email: 'fiel@exemplo.test',
       name: 'Usuário Teste',
       phone: '11988888888',
       role: 'FAITHFUL',
@@ -339,25 +381,19 @@ export const authService = {
       return;
     }
 
-    // Chamada real para a API
-    try {
-      const [refreshToken, pushToken] = await Promise.all([
-        getRefreshToken(),
-        AsyncStorage.getItem(PUSH_TOKEN_KEY).catch(() => null),
-      ]);
-      if (await getAccessToken()) {
-        await api.post('/auth/logout', {
-          ...(refreshToken ? { refreshToken } : {}),
-          ...(pushToken ? { pushToken } : {}),
-        });
-      }
-    } catch (error) {
-      // Mesmo se a chamada falhar, limpa os tokens locais (o servidor tira o
-      // push desta conta quando a próxima conta registrar o mesmo aparelho)
-      console.warn('Erro ao fazer logout na API:', error);
-    } finally {
-      await clearTokens();
-      await clearAccountLocalData();
+    // Limpa o aparelho primeiro e avisa o servidor em segundo plano: com sinal
+    // fraco (dentro da igreja) "Sair" não pode ficar parado esperando a resposta.
+    // Se o aviso falhar, o servidor tira o push desta conta quando a próxima
+    // conta registrar o mesmo aparelho.
+    const [accessToken, refreshToken, pushToken] = await Promise.all([
+      getAccessToken(),
+      getRefreshToken(),
+      AsyncStorage.getItem(PUSH_TOKEN_KEY).catch(() => null),
+    ]);
+    await clearTokens();
+    await clearAccountLocalData();
+    if (accessToken) {
+      notifyServerLogout(accessToken, refreshToken, pushToken).catch(() => undefined);
     }
   },
 

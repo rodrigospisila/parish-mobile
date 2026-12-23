@@ -30,9 +30,11 @@ import {
   ChoiceSheet,
   EmptyState,
   ErrorState,
+  FONT_SIZE,
   IconButton,
   LoadingState,
   Notice,
+  formatRelativeDate,
   type ChoiceOption,
 } from '../src/components/ui';
 import {
@@ -67,9 +69,6 @@ const REPORT_REASONS = [
 
 // "Meus pedidos" mostra os mais recentes; o resto abre em "Ver todos"
 const MINE_PREVIEW = 3;
-
-const shortDate = (iso: string) =>
-  new Date(iso).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
 
 /** Mural de oração: pedidos aprovados da comunidade + envio de novo pedido. */
 export default function PrayerRequestsScreen() {
@@ -384,7 +383,7 @@ export default function PrayerRequestsScreen() {
                     {request.title}
                   </Text>
                   <Text style={[styles.mineStatus, { color: statusColor }]}>
-                    {PRAYER_STATUS_LABELS[status]} · {shortDate(request.createdAt)}
+                    {PRAYER_STATUS_LABELS[status]} · {formatRelativeDate(request.createdAt)}
                   </Text>
                 </View>
                 <Button
@@ -485,7 +484,7 @@ export default function PrayerRequestsScreen() {
           )}
         </View>
         <Text style={styles.cardMeta} numberOfLines={1}>
-          {author} · {shortDate(request.createdAt)}
+          {author} · {formatRelativeDate(request.createdAt)}
         </Text>
         <Text style={styles.cardBody}>{request.description}</Text>
         <TouchableOpacity
@@ -650,7 +649,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     mineRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
     mineText: { flex: 1 },
     mineTitle: { fontSize: 14.5, fontWeight: '700', color: colors.text },
-    mineStatus: { fontSize: 12.5, fontWeight: '700', marginTop: 2 },
+    mineStatus: { fontSize: FONT_SIZE.caption, fontWeight: '700', marginTop: 2 },
     linkBtn: { minHeight: 44, justifyContent: 'center', alignItems: 'center' },
     linkText: { color: colors.primary, fontWeight: '700', fontSize: 14 },
     separator: { height: 10 },
@@ -666,8 +665,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     cardTop: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 4 },
     cardHeading: { flex: 1, gap: 2 },
     cardTitle: { fontSize: 15.5, fontWeight: '700', color: colors.text },
-    cardCategory: { fontSize: 12, fontWeight: '700', color: colors.primary },
-    cardMeta: { fontSize: 12, color: colors.textSecondary },
+    cardCategory: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.primary },
+    cardMeta: { fontSize: FONT_SIZE.caption, color: colors.textSecondary },
     cardBody: { fontSize: 14, color: colors.text, lineHeight: 21, marginTop: 4 },
     prayBtn: {
       flexDirection: 'row',

@@ -52,7 +52,7 @@ jobs:
       # O tsconfig inclui expo-env.d.ts e .expo/types (rotas tipadas —
       # experiments.typedRoutes no app.json), que são gerados pelo "expo start"
       # e ficam fora do git. Este comando os gera sem alterar o tsconfig.json.
-      # Sem eles, o tsc acusa um falso erro (ExternalLink.tsx).
+      # Sem eles, o tsc confere as rotas sem os tipos reais do expo-router.
       - name: Tipos gerados do Expo (expo-env.d.ts e rotas tipadas)
         run: pnpm exec expo customize tsconfig.json
       - name: Tipos (tsc --noEmit)

@@ -37,6 +37,12 @@ interface NotificationContextData {
   /** Ajustes do aparelho (permissão negada antes) */
   openSystemSettings: () => void;
   scheduledCount: number;
+  /**
+   * Favoritar um horário/evento cria o lembrete neste aparelho? (permissão do
+   * sistema + "Notificações" e "Lembretes" ligados no app). false = a tela
+   * avisa e oferece ligar, em vez de favoritar sem lembrete em silêncio.
+   */
+  remindersActive: boolean;
   updateSettings: (newSettings: Partial<NotificationSettings>) => Promise<void>;
   refreshScheduledNotifications: () => Promise<void>;
   rescheduleEventNotifications: () => Promise<void>;
@@ -226,8 +232,10 @@ export function NotificationProvider({ children }: NotificationProviderProps) {
         if (cleared && stillValid()) {
           touched.push('event_reminder');
           const now = new Date();
+          // Pelo fim: o evento de dia inteiro de hoje (começou à 00:00) ainda
+          // ganha o aviso das 8:00; o que já começou com hora é ignorado no agendamento
           await scheduleNotificationsForEvents(
-            eventsResult.value.filter((event) => new Date(event.startDate) > now),
+            eventsResult.value.filter((event) => new Date(event.endDate ?? event.startDate) > now),
             stillValid,
           );
         }
@@ -320,6 +328,7 @@ export function NotificationProvider({ children }: NotificationProviderProps) {
         requestPermission,
         openSystemSettings,
         scheduledCount,
+        remindersActive: isPermissionGranted && settings.enabled && settings.eventReminders,
         updateSettings,
         refreshScheduledNotifications,
         rescheduleEventNotifications,

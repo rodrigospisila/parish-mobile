@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { LayoutChangeEvent, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { FontAwesome5 } from '@expo/vector-icons';
 import type { ThemeColors } from '../../constants/Colors';
+import { FONT_SIZE } from '../ui';
 import type { MapCommunity } from '../../services/publicMapService';
 import {
   cityLine,
@@ -232,7 +233,7 @@ function createStyles(colors: ThemeColors) {
       paddingVertical: 4,
       borderRadius: 20,
     },
-    badgeText: { fontSize: 12, fontWeight: '800' },
+    badgeText: { fontSize: FONT_SIZE.badge, fontWeight: '800' },
     approxBox: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -243,7 +244,7 @@ function createStyles(colors: ThemeColors) {
       borderRadius: 10,
       backgroundColor: colors.goldSoft,
     },
-    approxText: { flex: 1, fontSize: 12.5, color: colors.text, fontWeight: '600' },
+    approxText: { flex: 1, fontSize: FONT_SIZE.caption, color: colors.text, fontWeight: '600' },
     masses: { marginTop: 12, gap: 7 },
     // Quebra a linha com fonte grande: horário + tipo + selos não cabem lado a lado
     massRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
@@ -256,7 +257,7 @@ function createStyles(colors: ThemeColors) {
       paddingVertical: 2,
       borderRadius: 6,
     },
-    offBadgeText: { fontSize: 11, fontWeight: '800', color: colors.error },
+    offBadgeText: { fontSize: FONT_SIZE.badge, fontWeight: '800', color: colors.error },
     // "Acontecendo agora": verde + texto (nunca só a cor)
     liveBadge: {
       paddingHorizontal: 7,
@@ -264,10 +265,10 @@ function createStyles(colors: ThemeColors) {
       borderRadius: 6,
       backgroundColor: colors.success + '1F',
     },
-    liveBadgeText: { fontSize: 11, fontWeight: '800', color: colors.success },
-    offReason: { fontSize: 12.5, color: colors.textSecondary, marginLeft: 16, marginTop: 1 },
+    liveBadgeText: { fontSize: FONT_SIZE.badge, fontWeight: '800', color: colors.success },
+    offReason: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginLeft: 16, marginTop: 1 },
     tag: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '700',
       color: colors.primary,
       backgroundColor: colors.highlightLight,

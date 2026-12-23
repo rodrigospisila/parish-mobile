@@ -23,6 +23,7 @@ import { useColors } from '../src/context/ThemeContext';
 import { useAuth } from '../src/context/AuthContext';
 import { usePlanLock } from '../src/context/EntitlementsContext';
 import { PlanLockedScreen } from '../src/components/PlanLockedState';
+import { FONT_SIZE, formatBRL } from '../src/components/ui';
 import {
   AgentContribution,
   AgentMember,
@@ -32,6 +33,7 @@ import {
   PRESENTIAL_METHOD_LABELS,
   CAMPAIGN_KIND_LABELS,
   isFinancialRole,
+  contributionMethodLabel,
   searchAgentMembers,
   registerAgentContribution,
   getAgentRecent,
@@ -55,7 +57,7 @@ const TITHER_STATUS_LABELS: Record<string, string> = {
   PENDING: 'Cadastro pendente',
 };
 
-const money = (value: number) => `R$ ${value.toFixed(2).replace('.', ',')}`;
+const money = formatBRL;
 const dateBR = (iso: string) => new Date(iso).toLocaleDateString('pt-BR');
 const dateTimeBR = (iso: string) =>
   new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -91,8 +93,6 @@ const parseAmount = (text: string) => {
   return Number.isFinite(value) ? Math.round(value * 100) / 100 : 0;
 };
 const methodLabel = (method: string) => PRESENTIAL_METHOD_LABELS[method as PresentialMethod] ?? method;
-/** lastContribution.method é o rótulo livre do histórico ('PIX', 'Dinheiro', 'Envelope'…): só o Pix ganha grafia amigável */
-const historyMethodLabel = (method: string) => (method === 'PIX' ? 'Pix' : method);
 /** Rótulo de histórico de um meio presencial recém-lançado — o mesmo que o backend devolve em lastContribution.method */
 const historyMethodOf = (paymentMethod: string) => (paymentMethod === 'PIX' ? 'PIX' : methodLabel(paymentMethod));
 const titherStatusLabel = (status: string) => TITHER_STATUS_LABELS[status] ?? status;
@@ -112,7 +112,7 @@ const kindText = (item: AgentContribution) =>
   item.campaign ? `Oferta · ${item.campaign.name}` : item.kind === 'TITHE' ? `Dízimo · ${monthLabel(item.referenceMonth)}` : 'Oferta';
 const lastContributionText = (member: AgentMember) =>
   member.lastContribution
-    ? `Última: ${money(member.lastContribution.amount)} · ${monthLabel(member.lastContribution.referenceMonth, true)} · ${historyMethodLabel(member.lastContribution.method)} · ${dateBR(member.lastContribution.date)}`
+    ? `Última: ${money(member.lastContribution.amount)} · ${monthLabel(member.lastContribution.referenceMonth, true)} · ${contributionMethodLabel(member.lastContribution.method)} · ${dateBR(member.lastContribution.date)}`
     : 'Nenhuma contribuição registrada';
 
 /**
@@ -838,9 +838,9 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     cardTitle: { fontSize: 16, fontWeight: '800', color: colors.text },
     cardBody: { fontSize: 14, color: colors.textSecondary, lineHeight: 20 },
-    meta: { fontSize: 12, color: colors.textTertiary, fontWeight: '600' },
+    meta: { fontSize: FONT_SIZE.caption, color: colors.textTertiary, fontWeight: '600' },
     sectionTitle: { fontSize: 14.5, fontWeight: '800', color: colors.text, marginBottom: 2 },
-    label: { fontSize: 12, fontWeight: '700', color: colors.textTertiary, textTransform: 'uppercase', marginTop: 4 },
+    label: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.textTertiary, textTransform: 'uppercase', marginTop: 4 },
     rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
     rowGap: { flexDirection: 'row', gap: 8, marginTop: 4 },
     kindRow: { flexDirection: 'row', gap: 8, flexWrap: 'wrap' },
@@ -865,7 +865,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       justifyContent: 'center',
     },
     kindChipOn: { borderColor: colors.primary, backgroundColor: colors.primary + '18' },
-    kindChipText: { fontSize: 12.5, fontWeight: '600', color: colors.textSecondary },
+    kindChipText: { fontSize: FONT_SIZE.caption, fontWeight: '600', color: colors.textSecondary },
     kindChipTextOn: { color: colors.primary },
     presetRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
     preset: {
@@ -929,7 +929,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     primaryBtnText: { color: colors.onPrimary, fontWeight: '800', fontSize: 15 },
     secondaryBtnSm: { borderWidth: 1, borderColor: colors.primary, borderRadius: 10, paddingVertical: 9, paddingHorizontal: 12, alignItems: 'center' },
     secondaryBtnSmText: { color: colors.primary, fontWeight: '700', fontSize: 13 },
-    hint: { fontSize: 12, color: colors.textTertiary, lineHeight: 17 },
+    hint: { fontSize: FONT_SIZE.small, color: colors.textTertiary, lineHeight: 20 },
     intentRow: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -940,21 +940,21 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderTopColor: colors.border,
     },
     intentTitle: { fontSize: 14, fontWeight: '700', color: colors.text },
-    intentMeta: { fontSize: 12, color: colors.textSecondary, marginTop: 2 },
-    badge: { fontSize: 11, fontWeight: '800', borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3, overflow: 'hidden' },
+    intentMeta: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 2 },
+    badge: { fontSize: FONT_SIZE.badge, fontWeight: '800', borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3, overflow: 'hidden' },
     badge_CONFIRMED: { backgroundColor: colors.success + '1F', color: colors.success },
     badge_CANCELLED: { backgroundColor: colors.error + '1F', color: colors.error },
     badgeTither: { backgroundColor: colors.primary + '18', color: colors.primary, marginTop: 2 },
-    link: { fontSize: 12.5, fontWeight: '700', color: colors.primary, marginTop: 2 },
-    undoLink: { fontSize: 12.5, fontWeight: '700', color: colors.error, marginTop: 2 },
+    link: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.primary, marginTop: 2 },
+    undoLink: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.error, marginTop: 2 },
     btnDisabled: { opacity: 0.45 },
     overlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', padding: 18 },
     sheet: { backgroundColor: colors.card, borderRadius: 18, padding: 18, maxHeight: '92%' },
     sheetTitle: { fontSize: 18, fontWeight: '800', color: colors.text, textAlign: 'center' },
-    sheetMeta: { fontSize: 12, color: colors.textSecondary, textAlign: 'center', marginTop: 2, marginBottom: 8 },
+    sheetMeta: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, textAlign: 'center', marginTop: 2, marginBottom: 8 },
     summary: { backgroundColor: colors.surface, borderRadius: 10, padding: 10, gap: 6, marginBottom: 10 },
     summaryRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 },
-    summaryLabel: { fontSize: 11, fontWeight: '700', color: colors.textTertiary, textTransform: 'uppercase', paddingTop: 1 },
+    summaryLabel: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.textTertiary, textTransform: 'uppercase', paddingTop: 1 },
     summaryValue: { flex: 1, fontSize: 13.5, fontWeight: '600', color: colors.text, textAlign: 'right' },
     targetChip: {
       flexDirection: 'row',
@@ -969,6 +969,6 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingHorizontal: 12,
       paddingVertical: 6,
     },
-    targetChipText: { flexShrink: 1, fontSize: 12.5, fontWeight: '700', color: colors.primary },
+    targetChipText: { flexShrink: 1, fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.primary },
     targetChipClose: { fontSize: 13, fontWeight: '800', color: colors.primary },
   });

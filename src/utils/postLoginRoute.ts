@@ -3,6 +3,7 @@
  * estava sugerindo uma correção sem estar logado). Fica só em memória e vence
  * em 30 minutos: se a pessoa desistir do login e entrar mais tarde por outro
  * caminho, cai na Home normalmente. O rascunho da sugestão fica salvo à parte.
+ * Conta nova (sem comunidade) só consome a rota ao terminar o assistente.
  */
 const TTL_MS = 30 * 60 * 1000;
 let pending: { path: string; at: number } | null = null;

@@ -19,7 +19,7 @@ import { FontAwesome5 } from '@expo/vector-icons';
 import { useColors } from '../../../src/context/ThemeContext';
 import { usePlanLock } from '../../../src/context/EntitlementsContext';
 import { PlanLockedScreen } from '../../../src/components/PlanLockedState';
-import { IconButton } from '../../../src/components/ui';
+import { FONT_SIZE, IconButton } from '../../../src/components/ui';
 import {
   CatechesisChatThread,
   getEnrollmentMessages,
@@ -223,8 +223,8 @@ export default function CatechesisChatScreen() {
           ) : (
             <>
               <Text style={styles.privacyNote}>
-                Só a família e a equipe da turma leem esta conversa. Tudo fica registrado. Mensagem
-                imprópria? Toque e segure nela para denunciar.
+                A família, a equipe da turma e a coordenação da catequese podem ler esta conversa. Tudo
+                fica registrado. Mensagem imprópria? Toque e segure nela para denunciar.
               </Text>
               {thread.muted === true && (
                 <Text style={styles.privacyNote}>
@@ -327,9 +327,9 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     headerBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
     headerTitle: { fontSize: 16, fontWeight: '800', color: colors.text },
-    headerSub: { fontSize: 11.5, color: colors.textSecondary },
+    headerSub: { fontSize: FONT_SIZE.caption, color: colors.textSecondary },
     scroll: { padding: 14, paddingBottom: 20, gap: 8 },
-    privacyNote: { fontSize: 11.5, color: colors.textTertiary, textAlign: 'center', marginBottom: 6 },
+    privacyNote: { fontSize: FONT_SIZE.caption, color: colors.textTertiary, textAlign: 'center', marginBottom: 6 },
     emptyText: { fontSize: 14, color: colors.textSecondary, textAlign: 'center', marginTop: 24 },
     row: { flexDirection: 'row' },
     rowMine: { justifyContent: 'flex-end' },
@@ -342,15 +342,15 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderColor: colors.border,
       borderBottomLeftRadius: 4,
     },
-    author: { fontSize: 11, fontWeight: '700', color: colors.textSecondary },
+    author: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.textSecondary },
     authorMine: { color: colors.onPrimary, opacity: 0.85 },
     body: { fontSize: 14.5, lineHeight: 20, color: colors.text },
     bodyMine: { color: colors.onPrimary },
     foot: { flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-end' },
-    time: { fontSize: 10.5, color: colors.textTertiary },
+    time: { fontSize: FONT_SIZE.badge, color: colors.textTertiary },
     timeMine: { color: colors.onPrimary, opacity: 0.8 },
     // ✓ enviada · ✓✓ entregue (apagado) · ✓✓ lida (cheio) — sobre a bolha azul
-    ticks: { fontSize: 11, fontWeight: '800', letterSpacing: -1.5, color: colors.onPrimary, opacity: 0.6 },
+    ticks: { fontSize: FONT_SIZE.badge, fontWeight: '800', letterSpacing: -1.5, color: colors.onPrimary, opacity: 0.6 },
     ticksRead: { opacity: 1 },
     composer: {
       flexDirection: 'row',
@@ -384,7 +384,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     sendBtnOff: { opacity: 0.45 },
     readOnly: {
       textAlign: 'center',
-      fontSize: 12.5,
+      fontSize: FONT_SIZE.caption,
       color: colors.textSecondary,
       padding: 12,
       borderTopWidth: StyleSheet.hairlineWidth,

@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useColors } from '../../context/ThemeContext';
+import { useModalAnimation } from '../../hooks/useReduceMotion';
 import { IconButton } from './IconButton';
 
 export type SheetProps = {
@@ -35,9 +36,10 @@ export type SheetProps = {
 export function Sheet({ visible, onClose, title, children, footer, dismissable = true, contentStyle }: SheetProps) {
   const colors = useColors();
   const insets = useSafeAreaInsets();
+  const animationType = useModalAnimation();
   const close = dismissable ? onClose : () => {};
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={close}>
+    <Modal visible={visible} transparent animationType={animationType} onRequestClose={close}>
       <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         <Pressable
           style={[styles.backdrop, { backgroundColor: colors.overlay }]}

@@ -5,6 +5,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import { useColors } from '../context/ThemeContext';
 import { useNotifications } from '../context/NotificationContext';
+import { useModalAnimation } from '../hooks/useReduceMotion';
 
 /** Quando a pessoa tocou em "Agora não" (o convite volta depois de alguns dias). */
 const DISMISSED_KEY = '@parish:pushPrimer:dismissedAt';
@@ -27,6 +28,7 @@ export default function NotificationPrimer({ enabled }: { enabled: boolean }) {
   const styles = createStyles(colors);
   // Android edge-to-edge: o Modal desenha sob as barras do sistema
   const insets = useSafeAreaInsets();
+  const animationType = useModalAnimation('fade');
   const { permissionChecked, permissionStatus, requestPermission } = useNotifications();
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -73,7 +75,7 @@ export default function NotificationPrimer({ enabled }: { enabled: boolean }) {
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={later}>
+    <Modal visible={visible} transparent animationType={animationType} onRequestClose={later}>
       <View style={styles.backdrop}>
         {/* Rola com a fonte do sistema bem aumentada: os botões nunca saem da tela */}
         <ScrollView

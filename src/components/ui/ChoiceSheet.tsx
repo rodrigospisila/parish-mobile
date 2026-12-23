@@ -3,6 +3,7 @@ import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TouchableOpac
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { FontAwesome5 } from '@expo/vector-icons';
 import { useColors } from '../../context/ThemeContext';
+import { useModalAnimation } from '../../hooks/useReduceMotion';
 import { Button } from './Button';
 import { MIN_TOUCH } from './touch';
 
@@ -41,6 +42,7 @@ const IOS_DISMISS_FALLBACK_MS = 600;
 export function ChoiceSheet({ visible, onClose, title, message, options, cancelLabel = 'Cancelar' }: ChoiceSheetProps) {
   const colors = useColors();
   const insets = useSafeAreaInsets();
+  const animationType = useModalAnimation();
   const pending = useRef<(() => void) | null>(null);
 
   const runPending = () => {
@@ -71,7 +73,7 @@ export function ChoiceSheet({ visible, onClose, title, message, options, cancelL
   };
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose} onDismiss={runPending}>
+    <Modal visible={visible} transparent animationType={animationType} onRequestClose={onClose} onDismiss={runPending}>
       <View style={styles.flex}>
         <Pressable
           style={[styles.backdrop, { backgroundColor: colors.overlay }]}

@@ -5,7 +5,7 @@ import { Stack, useFocusEffect, useRouter } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
 import { FontAwesome5, Ionicons } from '@expo/vector-icons';
 import CommunitySelector from '../src/components/CommunitySelector';
-import { Button, MIN_TOUCH } from '../src/components/ui';
+import { Button, FONT_SIZE, MIN_TOUCH } from '../src/components/ui';
 import { isManager, useAuth } from '../src/context/AuthContext';
 import { useColors } from '../src/context/ThemeContext';
 import { consumePendingCommunity } from '../src/utils/pendingCommunity';
@@ -93,7 +93,7 @@ export default function SelectCommunityScreen() {
         )}
 
         <View style={styles.footerRow}>
-          <Ionicons name="lock-closed" size={12} color={colors.textTertiary} />
+          <Ionicons name="lock-closed" size={12} color={colors.textSecondary} />
           <Text style={styles.footerHint}>Você pode alterar isso depois em Perfil.</Text>
         </View>
 
@@ -162,7 +162,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       lineHeight: 20,
     },
     footerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: 18 },
-    footerHint: { fontSize: 12.5, color: colors.textTertiary, textAlign: 'center' },
+    footerHint: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, textAlign: 'center' },
     helpBox: {
       marginTop: 22,
       padding: 16,

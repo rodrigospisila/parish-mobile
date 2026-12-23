@@ -60,9 +60,15 @@ TT0mQ/r5XyA4MEAiabn7XJjvCERlF2dcn2wqJw+CreTkkQ2R
 `,
 };
 
+// Só o build de desenvolvimento (perfil "development" do eas.json) aceita HTTP:
+// o client precisa buscar o bundle do Metro (http://IP:8081) e falar com a API
+// local. Com networkSecurityConfig, o Android ignora o usesCleartextTraffic do
+// manifesto. Preview e produção continuam só com HTTPS.
+const ALLOW_CLEARTEXT = process.env.EAS_BUILD_PROFILE === 'development';
+
 const NETWORK_SECURITY_CONFIG = `<?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false">
+    <base-config cleartextTrafficPermitted="${ALLOW_CLEARTEXT ? 'true' : 'false'}">
         <trust-anchors>
             <certificates src="system" />
             <certificates src="@raw/isrg_root_ye" />

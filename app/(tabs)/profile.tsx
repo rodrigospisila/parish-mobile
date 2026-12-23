@@ -30,14 +30,14 @@ import * as ImagePicker from 'expo-image-picker';
 import Constants from 'expo-constants';
 import * as Updates from 'expo-updates';
 import UserAvatar from '../../src/components/UserAvatar';
-import { getSupportEmail, hasParishContact, openParishContact, supportMailto } from '../../src/config/links';
+import { getSupportEmail, hasParishContact, parishContactOptions, supportMailto } from '../../src/config/links';
 import { uploadMyAvatar, deleteMyAvatar, hasAvatar, onAvatarVersion } from '../../src/services/avatarService';
 import { privacyService } from '../../src/services/privacyService';
 import { getErrorMessage } from '../../src/config/api';
 import { displayEmail } from '../../src/utils/displayEmail';
 import { useEntitlements } from '../../src/context/EntitlementsContext';
 import { canManageScheduleCancellations } from '../../src/services/massScheduleService';
-import { Button, ChoiceSheet, IconButton, MIN_TOUCH, Sheet, switchColors } from '../../src/components/ui';
+import { Button, ChoiceSheet, FONT_SIZE, IconButton, MIN_TOUCH, Sheet, switchColors } from '../../src/components/ui';
 import { countLabel } from '../../src/types';
 
 /** Antecedência dos lembretes locais (minutos) */
@@ -147,13 +147,25 @@ export default function ProfileScreen() {
     testNotification,
   } = useNotifications();
 
+  // Com sinal fraco o aviso ao servidor demora: "Saindo…" e botão travado até terminar
+  const [signingOut, setSigningOut] = React.useState(false);
+  const confirmSignOut = async () => {
+    setSigningOut(true);
+    try {
+      await signOut();
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
   const handleSignOut = () => {
+    if (signingOut) return;
     Alert.alert(
       'Sair',
       'Tem certeza que deseja sair?',
       [
         { text: 'Cancelar', style: 'cancel' },
-        { text: 'Sair', onPress: signOut, style: 'destructive' },
+        { text: 'Sair', onPress: () => void confirmSignOut(), style: 'destructive' },
       ],
       { cancelable: true }
     );
@@ -193,6 +205,7 @@ export default function ProfileScreen() {
   // Escolhas com mais de 3 opções vão numa folha (no Android o Alert mostra só 3 botões)
   const [reminderMenu, setReminderMenu] = React.useState(false);
   const [photoMenu, setPhotoMenu] = React.useState(false);
+  const [contactMenu, setContactMenu] = React.useState(false);
   const [savingPhoto, setSavingPhoto] = React.useState(false);
   // null = não deu para saber (sem internet): "Remover foto" continua oferecido
   const [hasPhoto, setHasPhoto] = React.useState<boolean | null>(null);
@@ -216,9 +229,9 @@ export default function ProfileScreen() {
   const formatReminderTime = (minutes: number): string => {
     const known = REMINDER_OPTIONS.find((option) => option.minutes === minutes);
     if (known) return known.label;
-    if (minutes >= 1440) return `${Math.floor(minutes / 1440)} dia(s)`;
-    if (minutes >= 60) return `${Math.floor(minutes / 60)} hora(s)`;
-    return `${minutes} minutos`;
+    if (minutes >= 1440) return countLabel(Math.floor(minutes / 1440), 'dia', 'dias');
+    if (minutes >= 60) return countLabel(Math.floor(minutes / 60), 'hora', 'horas');
+    return countLabel(minutes, 'minuto', 'minutos');
   };
 
   /** Trocar/remover a foto de perfil (aparece em todos os avatares do app). */
@@ -240,33 +253,41 @@ export default function ProfileScreen() {
   };
 
   const takePhoto = async () => {
-    const perm = await ImagePicker.requestCameraPermissionsAsync();
-    if (!perm.granted) {
-      Alert.alert(
-        'Câmera sem permissão',
-        'Para tirar a foto do perfil, permita o acesso à câmera nos Ajustes do aparelho. Você também pode escolher uma foto da galeria.',
-        [
-          { text: 'Agora não', style: 'cancel' },
-          { text: 'Abrir Ajustes', onPress: () => void Linking.openSettings() },
-        ],
-        { cancelable: true },
-      );
-      return;
+    try {
+      const perm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert(
+          'Câmera sem permissão',
+          'Para tirar a foto do perfil, permita o acesso à câmera nos Ajustes do aparelho. Você também pode escolher uma foto da galeria.',
+          [
+            { text: 'Agora não', style: 'cancel' },
+            { text: 'Abrir Ajustes', onPress: () => void Linking.openSettings() },
+          ],
+          { cancelable: true },
+        );
+        return;
+      }
+      const picked = await ImagePicker.launchCameraAsync({ quality: 0.4, allowsEditing: true, aspect: [1, 1] });
+      const asset = picked.assets?.[0];
+      if (asset) void sendPhoto(asset);
+    } catch {
+      Alert.alert('Não foi possível abrir a câmera', 'Tente de novo ou escolha uma foto da galeria.');
     }
-    const picked = await ImagePicker.launchCameraAsync({ quality: 0.4, allowsEditing: true, aspect: [1, 1] });
-    const asset = picked.assets?.[0];
-    if (asset) void sendPhoto(asset);
   };
 
   const pickPhoto = async () => {
-    const picked = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images'],
-      quality: 0.4,
-      allowsEditing: true,
-      aspect: [1, 1],
-    });
-    const asset = picked.assets?.[0];
-    if (asset) void sendPhoto(asset);
+    try {
+      const picked = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.4,
+        allowsEditing: true,
+        aspect: [1, 1],
+      });
+      const asset = picked.assets?.[0];
+      if (asset) void sendPhoto(asset);
+    } catch {
+      Alert.alert('Não foi possível abrir a galeria', 'Tente de novo em instantes.');
+    }
   };
 
   const confirmRemovePhoto = () => {
@@ -443,8 +464,9 @@ export default function ProfileScreen() {
               style={styles.headerAction}
               onPress={() => router.push('/member-availability')}
               accessibilityRole="button"
+              accessibilityLabel="Minha disponibilidade nas escalas. Avise quando não puder servir"
             >
-              <Text style={styles.headerActionText}>Minha disponibilidade</Text>
+              <Text style={styles.headerActionText}>Minha disponibilidade nas escalas</Text>
             </TouchableOpacity>
           )}
           {!catechesisLocked && (
@@ -511,7 +533,7 @@ export default function ProfileScreen() {
                 <TouchableOpacity
                   style={styles.infoRow}
                   activeOpacity={0.7}
-                  onPress={() => openParishContact(parishContact)}
+                  onPress={() => setContactMenu(true)}
                   accessibilityRole="button"
                 >
                   <Text style={styles.infoLabel}>Secretaria</Text>
@@ -795,8 +817,15 @@ export default function ProfileScreen() {
           </View>
         </View>
 
-        <TouchableOpacity style={styles.signOutButton} onPress={handleSignOut}>
-          <Text style={styles.signOutText}>Sair da conta</Text>
+        <TouchableOpacity
+          style={[styles.signOutButton, signingOut && styles.signOutBusy]}
+          onPress={handleSignOut}
+          disabled={signingOut}
+          accessibilityRole="button"
+          accessibilityState={{ busy: signingOut, disabled: signingOut }}
+        >
+          {signingOut ? <ActivityIndicator color={colors.onFill} /> : null}
+          <Text style={styles.signOutText}>{signingOut ? 'Saindo…' : 'Sair da conta'}</Text>
         </TouchableOpacity>
 
         {/* Zona de risco — exclusão da conta (App Store 5.1.1(v) / LGPD) */}
@@ -840,6 +869,14 @@ ${appVersionLabel()}`)).catch(() =>
           accessibilityHint: option.minutes === settings.reminderTime ? 'Opção atual' : undefined,
           onPress: () => void updateSettings({ reminderTime: option.minutes }),
         }))}
+      />
+
+      <ChoiceSheet
+        visible={contactMenu}
+        onClose={() => setContactMenu(false)}
+        title="Falar com a secretaria"
+        message="Como prefere entrar em contato?"
+        options={parishContact ? parishContactOptions(parishContact) : []}
       />
 
       <ChoiceSheet
@@ -985,7 +1022,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       alignItems: 'center',
       justifyContent: 'center',
     },
-    avatarHint: { fontSize: 11.5, color: colors.textSecondary, marginTop: 6, marginBottom: 6 },
+    avatarHint: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 6, marginBottom: 6 },
     userName: { fontSize: 22, fontWeight: 'bold', color: colors.text },
     userEmail: { fontSize: 14, color: colors.textSecondary, marginTop: 4 },
     headerAction: {
@@ -1036,7 +1073,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     preferenceTextContainer: { flex: 1, marginRight: 10 },
     preferenceLabel: { fontSize: 16, color: colors.text },
-    preferenceDescription: { fontSize: 12, color: colors.textTertiary, marginTop: 2 },
+    preferenceDescription: { fontSize: FONT_SIZE.caption, color: colors.textTertiary, marginTop: 2 },
     checkmark: { fontSize: 18, color: colors.primary, fontWeight: 'bold' },
     chevron: { fontSize: 20, color: colors.textTertiary },
     signOutButton: {
@@ -1045,8 +1082,12 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.errorFill,
       padding: 16,
       borderRadius: 12,
+      flexDirection: 'row',
       alignItems: 'center',
+      justifyContent: 'center',
+      gap: 10,
     },
+    signOutBusy: { opacity: 0.7 },
     signOutText: { color: colors.onFill, fontSize: 16, fontWeight: '600' },
     deleteButton: {
       marginTop: 14,
@@ -1059,7 +1100,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     deleteText: { color: colors.error, fontSize: 15, fontWeight: '600' },
     deleteHint: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.caption,
       color: colors.textTertiary,
       textAlign: 'center',
       marginTop: 6,
@@ -1080,5 +1121,5 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     phoneRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
     phoneField: { flexGrow: 1, minWidth: 170 },
     versionContainer: { alignItems: 'center', paddingVertical: 20, marginBottom: 20 },
-    versionText: { fontSize: 12, color: colors.textTertiary },
+    versionText: { fontSize: FONT_SIZE.caption, color: colors.textTertiary },
   });

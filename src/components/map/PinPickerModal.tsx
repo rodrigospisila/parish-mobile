@@ -3,6 +3,7 @@ import { ActivityIndicator, Modal, StyleSheet, Text, TouchableOpacity, View } fr
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { FontAwesome5 } from '@expo/vector-icons';
 import type { ThemeColors } from '../../constants/Colors';
+import { useModalAnimation } from '../../hooks/useReduceMotion';
 import { FALLBACK_MAP_CONFIG, MapConfig, getMapConfig } from '../../services/publicMapService';
 import { readCache, writeCache } from '../../utils/offlineCache';
 import ChurchMap, { ChurchMapHandle, MapBaseMode, MapMoveEvent } from './ChurchMap';
@@ -39,6 +40,7 @@ interface Props {
 
 export default function PinPickerModal({ visible, colors, dark, initial, current, onClose, onConfirm }: Props) {
   const insets = useSafeAreaInsets();
+  const animationType = useModalAnimation();
   const mapRef = useRef<ChurchMapHandle>(null);
   const [config, setConfig] = useState<MapConfig | null>(null);
   const [baseMode, setBaseMode] = useState<MapBaseMode>('satellite');
@@ -94,7 +96,7 @@ export default function PinPickerModal({ visible, colors, dark, initial, current
   const styles = createStyles(colors);
 
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose} statusBarTranslucent>
+    <Modal visible={visible} animationType={animationType} onRequestClose={onClose} statusBarTranslucent>
       <View style={styles.container}>
         {config ? (
           <ChurchMap
@@ -125,13 +127,17 @@ export default function PinPickerModal({ visible, colors, dark, initial, current
           style={[styles.top, { paddingTop: insets.top + 8 }]}
           onLayout={(e) => setTopH(Math.round(e.nativeEvent.layout.height))}
         >
-          <TouchableOpacity style={styles.roundBtn} onPress={onClose} hitSlop={8} accessibilityLabel="Fechar">
+          <TouchableOpacity style={styles.roundBtn} onPress={onClose} hitSlop={8} accessibilityRole="button" accessibilityLabel="Fechar">
             <FontAwesome5 name="times" size={17} color={colors.text} />
           </TouchableOpacity>
           <View style={styles.tip}>
             <Text style={styles.tipTitle}>Arraste o mapa até a porta da igreja</Text>
             <Text style={styles.tipSub}>
-              {current ? 'O pino azul mostra onde ela está hoje no mapa.' : 'Use dois dedos para aproximar.'}
+              {current
+                ? current.approx
+                  ? 'O pino cinza tracejado mostra onde ela está hoje no mapa (lugar aproximado).'
+                  : 'O pino azul mostra onde ela está hoje no mapa.'
+                : 'Use dois dedos para aproximar.'}
             </Text>
           </View>
         </View>

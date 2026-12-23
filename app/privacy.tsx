@@ -28,7 +28,8 @@ import { authService } from '../src/services/authService';
 import { privacyService, ConsentRow, ConsentType, Dependent } from '../src/services/privacyService';
 import { AUTH_WEB_URL } from '../src/components/auth/authPalette';
 import { getSupportEmail } from '../src/config/links';
-import { ErrorState, MIN_TOUCH, Notice, switchColors } from '../src/components/ui';
+import { displayEmail } from '../src/utils/displayEmail';
+import { ErrorState, FONT_SIZE, MIN_TOUCH, Notice, switchColors } from '../src/components/ui';
 
 const CONSENT_COPY: Record<ConsentType, { title: string; description: string }> = {
   COMMUNICATIONS: {
@@ -89,7 +90,7 @@ export default function PrivacyScreen() {
   const router = useRouter();
   const colors = useColors();
   const styles = createStyles(colors);
-  const { signOut } = useAuth();
+  const { user, signOut } = useAuth();
 
   const [memberId, setMemberId] = useState<string | null>(null);
   const [consents, setConsents] = useState<ConsentRow[]>([]);
@@ -231,6 +232,31 @@ export default function PrivacyScreen() {
           : `Não foi possível excluir a conta agora. Tente novamente ou fale com o suporte: ${getSupportEmail()}.`,
       );
     }
+  };
+
+  /**
+   * Quem entra por Face ID/digital muitas vezes não lembra a senha: sai da conta e
+   * abre "Esqueci minha senha" com o e-mail (ou o celular) já preenchido.
+   */
+  const goToForgotPassword = async () => {
+    const login =
+      displayEmail(user?.email) || (user?.phone ?? '').replace(/\D/g, '').replace(/^55(?=\d{10,11}$)/, '');
+    setAskPassword(false);
+    setDeletePassword('');
+    await signOut();
+    router.replace({ pathname: '/(auth)/forgot-password', params: login ? { login } : {} } as never);
+  };
+
+  const forgotPassword = () => {
+    Alert.alert(
+      'Criar uma nova senha',
+      'Você vai sair da conta para criar uma nova senha. Depois de entrar com ela, volte em Perfil → Excluir minha conta.',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        { text: 'Continuar', onPress: () => void goToForgotPassword() },
+      ],
+      { cancelable: true },
+    );
   };
 
   const handleDelete = () => {
@@ -428,6 +454,14 @@ export default function PrivacyScreen() {
               placeholderTextColor={colors.placeholder}
               accessibilityLabel="Senha atual"
             />
+            <TouchableOpacity
+              onPress={forgotPassword}
+              disabled={deleting}
+              accessibilityRole="button"
+              style={styles.forgotBtn}
+            >
+              <Text style={styles.forgotText}>Esqueci minha senha</Text>
+            </TouchableOpacity>
             <View style={styles.modalActions}>
               <TouchableOpacity
                 onPress={() => {
@@ -498,7 +532,9 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       fontSize: 16,
       color: colors.text,
     },
-    modalActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 14 },
+    forgotBtn: { alignSelf: 'flex-start', minHeight: MIN_TOUCH, justifyContent: 'center', marginTop: 4 },
+    forgotText: { fontSize: FONT_SIZE.small, fontWeight: '700', color: colors.primary },
+    modalActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 6 },
     modalBtn: { minHeight: MIN_TOUCH, minWidth: MIN_TOUCH, paddingHorizontal: 12, justifyContent: 'center', alignItems: 'center' },
     modalCancel: { fontSize: 16, color: colors.textSecondary, fontWeight: '600' },
     modalDanger: { fontSize: 16, color: colors.error, fontWeight: '800' },
@@ -508,7 +544,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     consentText: { flex: 1 },
     consentTitle: { fontSize: 15, fontWeight: '700', color: colors.text },
     consentDescription: { fontSize: 13, color: colors.textSecondary, marginTop: 3, lineHeight: 18 },
-    consentDefault: { fontSize: 12.5, color: colors.textSecondary, marginTop: 4, fontStyle: 'italic' },
+    consentDefault: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 4, fontStyle: 'italic' },
     actionRow: { flexDirection: 'row', alignItems: 'center', padding: 16, gap: 12 },
     actionText: { fontSize: 15, fontWeight: '700', color: colors.primary },
     deleteBtn: {

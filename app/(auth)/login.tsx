@@ -17,6 +17,7 @@ import { useAuth, type SignedInAccount } from '../../src/context/AuthContext';
 import { LAST_LOGIN_KEY, LEGACY_LAST_EMAIL_KEY, type LoginData } from '../../src/services/authService';
 import { biometricService, type BiometricSupport } from '../../src/services/biometricService';
 import { isSessionEnded } from '../../src/utils/sessionNotice';
+import { TECHNICAL_EMAIL_DOMAIN } from '../../src/utils/displayEmail';
 import {
   AuthButton,
   AuthCard,
@@ -55,6 +56,9 @@ const toLoginData = (typed: string, password: string): LoginData | null => {
   if (digits.length >= 10 && digits.length <= 13) return { phone: value, password };
   return null;
 };
+
+/** E-mail técnico de conta só com celular: entra, mas nunca aparece no campo */
+const isTechnicalLogin = (value: string) => value.trim().toLowerCase().endsWith(TECHNICAL_EMAIL_DOMAIN);
 
 /** Traduz a falha do login para uma frase que o fiel entende */
 const loginErrorMessage = (error: any): string => {
@@ -102,7 +106,7 @@ export default function LoginScreen() {
       try {
         const saved =
           (await AsyncStorage.getItem(LAST_LOGIN_KEY)) ?? (await AsyncStorage.getItem(LEGACY_LAST_EMAIL_KEY));
-        if (saved) setLogin((current) => current || saved);
+        if (saved && !isTechnicalLogin(saved)) setLogin((current) => current || saved);
       } catch {
         // sem armazenamento: só não pré-preenche
       }
@@ -196,7 +200,7 @@ export default function LoginScreen() {
     try {
       const result = await signIn(data);
       setFailedAttempts(0);
-      AsyncStorage.setItem(LAST_LOGIN_KEY, typedLogin.trim()).catch(() => {});
+      if (!isTechnicalLogin(typedLogin)) AsyncStorage.setItem(LAST_LOGIN_KEY, typedLogin.trim()).catch(() => {});
       pendingCredentials.current = { login: typedLogin.trim(), password: typedPassword, viaBiometric };
 
       if (result.requiresTwoFactor) {
@@ -248,11 +252,16 @@ export default function LoginScreen() {
     clearError();
     const credentials = await biometricService.unlock(bioSupport.label);
     if (!credentials) {
-      // Cancelou, falhou ou as credenciais sumiram (unlock já desativa nesse caso)
-      setBioEnabled(await biometricService.isEnabled());
+      // Cancelou, sensor bloqueado por tentativas ou as credenciais sumiram
+      // (unlock só desativa neste último caso: aí o botão some, com o porquê)
+      const stillEnabled = await biometricService.isEnabled();
+      setBioEnabled(stillEnabled);
+      if (!stillEnabled) {
+        showError(`Não foi possível entrar com ${bioSupport.label} agora. Entre com a senha para ativar de novo.`);
+      }
       return;
     }
-    setLogin(credentials.login);
+    if (!isTechnicalLogin(credentials.login)) setLogin(credentials.login);
     doLogin(credentials.login, credentials.password, true);
   };
 
@@ -448,14 +457,6 @@ export default function LoginScreen() {
         <Text style={styles.footerText}>Ainda não tem conta?</Text>
         <AuthLink label="Criar conta" disabled={isLoading} onPress={() => router.push('/(auth)/phone-verify' as never)} />
       </View>
-
-      {__DEV__ && (
-        <View style={styles.testCredentials}>
-          <Text style={styles.testTitle}>Credenciais de Teste:</Text>
-          <Text style={styles.testText}>Com comunidade: adm@santarita.com.br / 12345678</Text>
-          <Text style={styles.testText}>Sem comunidade: user@test.com / 12345678</Text>
-        </View>
-      )}
     </AuthCard>
   );
 
@@ -577,23 +578,5 @@ const createStyles = (colors: AuthColors, palette: AuthPalette) =>
     },
     legalDot: {
       color: colors.textTertiary,
-    },
-    testCredentials: {
-      marginTop: 16,
-      padding: 12,
-      backgroundColor: colors.highlightLight,
-      borderRadius: 8,
-      borderWidth: 1,
-      borderColor: colors.highlight,
-    },
-    testTitle: {
-      fontSize: 12,
-      fontWeight: '600',
-      color: colors.text,
-      marginBottom: 4,
-    },
-    testText: {
-      fontSize: 11,
-      color: colors.textSecondary,
     },
   });

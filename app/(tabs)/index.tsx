@@ -42,7 +42,8 @@ import { useColors } from '../../src/context/ThemeContext';
 import { textOn } from '../../src/constants/Colors';
 import { useEventTypeColor } from '../../src/hooks/useThemedStyles';
 import { useFontScale } from '../../src/hooks/useFontScale';
-import { CachedDataNotice, ErrorState, IconButton, MIN_TOUCH, describeLoadError } from '../../src/components/ui';
+import { CachedDataNotice, ErrorState, FONT_SIZE, IconButton, MIN_TOUCH, describeLoadError } from '../../src/components/ui';
+import { useModalAnimation } from '../../src/hooks/useReduceMotion';
 import { getErrorMessage } from '../../src/config/api';
 import { useNotifications } from '../../src/context/NotificationContext';
 import { useEntitlements, usePlanLock } from '../../src/context/EntitlementsContext';
@@ -72,6 +73,7 @@ import { aoVivo, horaDe, intervalo } from '../../src/utils/aoVivo';
 import {
   MassSchedule,
   MassScheduleType,
+  countLabel,
   massScheduleTypeLabels,
   massScheduleTypePluralLabels,
 } from '../../src/types';
@@ -121,6 +123,13 @@ function initialsOf(name?: string): string {
 }
 
 const SHORT_DAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+
+/** Antecedência do lembrete para leitura: 30 → "30 minutos", 60 → "1 hora", 1440 → "1 dia". */
+function reminderLeadLabel(minutes: number): string {
+  if (minutes >= 1440 && minutes % 1440 === 0) return countLabel(minutes / 1440, 'dia', 'dias');
+  if (minutes >= 60 && minutes % 60 === 0) return countLabel(minutes / 60, 'hora', 'horas');
+  return countLabel(minutes, 'minuto', 'minutos');
+}
 
 /** Ordem das abas da agenda fixa no Início (só aparecem os tipos cadastrados) */
 const FIXED_TYPE_ORDER: MassScheduleType[] = ['MASS', 'WORD_CELEBRATION', 'CONFESSION', 'ADORATION', 'ROSARY'];
@@ -290,7 +299,20 @@ export default function HomeScreen() {
   const { isLarge: largeFont } = useFontScale();
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { rescheduleEventNotifications } = useNotifications();
+  const {
+    rescheduleEventNotifications,
+    settings: notificationSettings,
+    isPermissionGranted,
+    permissionChecked,
+    canAskPermissionAgain,
+    requestPermission,
+    openSystemSettings,
+    remindersActive: remindersOn,
+  } = useNotifications();
+  const liturgyModalAnimation = useModalAnimation();
+  const pickerModalAnimation = useModalAnimation('fade');
+  /** Aviso "lembretes desligados" ao favoritar: no máximo uma vez enquanto o Início estiver aberto */
+  const reminderOffWarnedRef = useRef(false);
   // Lembretes dos favoritos ao voltar ao primeiro plano (R3#55): suspensões
   // novas ("não haverá") e a janela de avisos avulsos se renovam sem precisar
   // fechar o app — no máximo 1 vez a cada 6 h. A abertura já reagenda (contexto).
@@ -461,10 +483,11 @@ export default function HomeScreen() {
   const loadLiveToday = useCallback(async (communityId: string) => {
     try {
       // O backend exige `to` DEPOIS de `from` (from = to dava 400 "Período
-      // inválido" a cada carga): pede hoje→amanhã e fica só com o que está em
-      // andamento — `happeningNow` (decidido no fuso da comunidade) só vale
-      // para a ocorrência de hoje.
-      const occurrences = await getFixedOccurrencesBetween(communityId, chaveDaquiA(0), chaveDaquiA(1));
+      // inválido" a cada carga): pede ontem→amanhã e fica só com o que está em
+      // andamento — `happeningNow` é decidido no fuso da comunidade, e a
+      // celebração de ontem que passa da meia-noite (vigília, Missa do Galo)
+      // continua "acontecendo agora" depois das 00:00.
+      const occurrences = await getFixedOccurrencesBetween(communityId, chaveDaquiA(-1), chaveDaquiA(1));
       if (fixedCommunityRef.current !== communityId) return;
       const live: Record<string, FixedOccurrence> = {};
       occurrences.filter(aoVivo).forEach((occurrence) => {
@@ -731,7 +754,7 @@ export default function HomeScreen() {
   const visibleFixedSchedules = knownFixedSchedules.filter((schedule) => schedule.type === activeFixedTab);
   const fixedSectionTitle =
     fixedTypes.length === 0 || (fixedTypes.length === 1 && fixedTypes[0] === 'MASS')
-      ? 'Missas fixas'
+      ? 'Horários de missa'
       : fixedTypes.length === 1
         ? massScheduleTypePluralLabels[fixedTypes[0]]
         : fixedTypes.length === 2 && fixedTypes[0] === 'MASS' && fixedTypes[1] === 'CONFESSION'
@@ -755,6 +778,38 @@ export default function HomeScreen() {
   const fixedTitleOf = (schedule: MassSchedule) =>
     schedule.notes || (schedule.type === 'MASS' ? 'Santa Missa' : massScheduleTypeLabels[schedule.type] ?? 'Horário');
 
+  /**
+   * Favoritou sem como ser avisado: explica e oferece o caminho (permissão do
+   * sistema ou o perfil). Antes da primeira leitura da permissão, não diz nada.
+   */
+  const warnIfRemindersOff = () => {
+    if (remindersOn || !permissionChecked || reminderOffWarnedRef.current) return;
+    reminderOffWarnedRef.current = true;
+    if (!isPermissionGranted) {
+      Alert.alert(
+        'Avisos desligados',
+        'O horário foi salvo nos favoritos, mas o Parish não tem permissão para mandar notificações. Permita para ser avisado antes.',
+        [
+          { text: 'Agora não', style: 'cancel' },
+          canAskPermissionAgain
+            ? { text: 'Permitir', onPress: () => void requestPermission() }
+            : { text: 'Abrir configurações', onPress: openSystemSettings },
+        ],
+        { cancelable: true },
+      );
+      return;
+    }
+    Alert.alert(
+      'Avisos desligados',
+      'O horário foi salvo nos favoritos, mas os lembretes estão desligados. No Perfil, ligue "Notificações" e "Lembretes de eventos e horários favoritos".',
+      [
+        { text: 'Agora não', style: 'cancel' },
+        { text: 'Abrir perfil', onPress: () => router.push('/(tabs)/profile' as never) },
+      ],
+      { cancelable: true },
+    );
+  };
+
   const handleToggleMassScheduleFavorite = async (schedule: MassSchedule) => {
     const isFavorite = favoriteMassScheduleSet.has(schedule.id);
     setFavoriteMassScheduleIds((prev) =>
@@ -766,6 +821,7 @@ export default function HomeScreen() {
         await removeFavoriteMassSchedule(schedule.id);
       } else {
         await addFavoriteMassSchedule(schedule.id);
+        warnIfRemindersOff();
       }
       await rescheduleEventNotifications();
     } catch (error) {
@@ -783,18 +839,23 @@ export default function HomeScreen() {
 
     const previousFavorites = favoriteMassScheduleIds;
 
+    // Uma requisição por horário: as que deram certo ficam gravadas no
+    // servidor mesmo se outra falhar — a tela fica com o resultado real de cada uma
     if (allMassSchedulesFavorited) {
-      const idsToRemove = new Set(visibleFixedSchedules.map((schedule) => schedule.id));
-      setFavoriteMassScheduleIds(previousFavorites.filter((id) => !idsToRemove.has(id)));
+      const idsToRemove = visibleFixedSchedules.map((schedule) => schedule.id);
+      setFavoriteMassScheduleIds(previousFavorites.filter((id) => !idsToRemove.includes(id)));
 
-      try {
-        await Promise.all(
-          Array.from(idsToRemove).map((id) => removeFavoriteMassSchedule(id))
+      const results = await Promise.allSettled(idsToRemove.map((id) => removeFavoriteMassSchedule(id)));
+      const removed = new Set(idsToRemove.filter((_, index) => results[index].status === 'fulfilled'));
+      setFavoriteMassScheduleIds(previousFavorites.filter((id) => !removed.has(id)));
+      if (removed.size > 0) await rescheduleEventNotifications();
+      if (removed.size < idsToRemove.length) {
+        Alert.alert(
+          'Não foi possível remover todos',
+          removed.size > 0
+            ? 'Alguns horários continuam nos favoritos. Tente de novo em instantes.'
+            : 'Verifique sua conexão e tente de novo.',
         );
-        await rescheduleEventNotifications();
-      } catch (error) {
-        setFavoriteMassScheduleIds(previousFavorites);
-        Alert.alert('Erro', 'Não foi possível remover os favoritos.');
       }
       return;
     }
@@ -805,12 +866,20 @@ export default function HomeScreen() {
 
     setFavoriteMassScheduleIds(Array.from(new Set([...previousFavorites, ...idsToAdd])));
 
-    try {
-      await Promise.all(idsToAdd.map((id) => addFavoriteMassSchedule(id)));
+    const results = await Promise.allSettled(idsToAdd.map((id) => addFavoriteMassSchedule(id)));
+    const added = idsToAdd.filter((_, index) => results[index].status === 'fulfilled');
+    setFavoriteMassScheduleIds(Array.from(new Set([...previousFavorites, ...added])));
+    if (added.length > 0) {
+      warnIfRemindersOff();
       await rescheduleEventNotifications();
-    } catch (error) {
-      setFavoriteMassScheduleIds(previousFavorites);
-      Alert.alert('Erro', 'Não foi possível favoritar todos os horários.');
+    }
+    if (added.length < idsToAdd.length) {
+      Alert.alert(
+        'Não foi possível favoritar todos',
+        added.length > 0
+          ? 'Alguns horários ficaram de fora. Tente de novo em instantes.'
+          : 'Verifique sua conexão e tente de novo.',
+      );
     }
   };
 
@@ -939,7 +1008,7 @@ export default function HomeScreen() {
     const relative = diffDays === 0 ? 'Hoje' : diffDays === 1 ? 'Amanhã' : `Em ${diffDays} dias`;
     const when = isAllDay ? 'Dia todo' : format(start, 'HH:mm');
     const meta = isFixed
-      ? `${fixedType === 'MASS' ? 'Missa fixa' : 'Horário fixo'}${location ? ` · ${location}` : ''}`
+      ? `${fixedType ? massScheduleTypeLabels[fixedType] : 'Celebração'}${location ? ` · ${location}` : ''}`
       : location || 'A definir';
 
     return (
@@ -1049,6 +1118,11 @@ export default function HomeScreen() {
             })}
           </View>
         ) : null}
+        <Text style={styles.favoriteHint}>
+          {remindersOn || !permissionChecked
+            ? `Toque na estrela para ser avisado ${reminderLeadLabel(notificationSettings.reminderTime)} antes.`
+            : 'Toque na estrela para salvar nos favoritos. Para ser avisado antes, ligue as notificações.'}
+        </Text>
         {visibleFixedSchedules.map((schedule) => {
           const isFavorite = favoriteMassScheduleSet.has(schedule.id);
           const live = isLiveNow(schedule);
@@ -1099,7 +1173,8 @@ export default function HomeScreen() {
                 style={styles.massScheduleFavoriteButton}
                 onPress={() => handleToggleMassScheduleFavorite(schedule)}
                 accessibilityRole="button"
-                accessibilityLabel={isFavorite ? 'Remover favorito' : 'Adicionar favorito'}
+                accessibilityState={{ selected: isFavorite }}
+                accessibilityLabel={`${isFavorite ? 'Não avisar mais' : 'Avisar antes'}: ${fixedTitleOf(schedule)}, ${schedule.time}`}
                 hitSlop={8}
               >
                 <FontAwesome5
@@ -1143,9 +1218,9 @@ export default function HomeScreen() {
     const isFallback = normalizeText(gospelText).includes('liturgia nao disponivel');
 
     const readingItems: { key: string; label: string; reading?: LiturgyReading }[] = [
-      { key: 'first', label: '1a Leitura', reading: liturgy.firstReading },
+      { key: 'first', label: '1ª Leitura', reading: liturgy.firstReading },
       { key: 'psalm', label: 'Salmo', reading: liturgy.psalm },
-      { key: 'second', label: '2a Leitura', reading: liturgy.secondReading },
+      { key: 'second', label: '2ª Leitura', reading: liturgy.secondReading },
       { key: 'gospel', label: 'Evangelho', reading: liturgy.gospel },
     ];
 
@@ -1210,7 +1285,9 @@ export default function HomeScreen() {
                 toggleReading(item.key);
               }}
               accessibilityRole="button"
-              accessibilityLabel={`Alternar ${item.label}`}
+              accessibilityLabel={reference ? `${item.label}, ${reference}` : item.label}
+              accessibilityState={{ expanded: isExpanded }}
+              accessibilityHint={isExpanded ? 'Oculta o texto da leitura' : 'Mostra o texto da leitura'}
             >
               {headerContent}
             </Pressable>
@@ -1315,7 +1392,7 @@ export default function HomeScreen() {
         <Modal
           visible={isLiturgyModalVisible}
           transparent={true}
-          animationType="slide"
+          animationType={liturgyModalAnimation}
           onRequestClose={() => setIsLiturgyModalVisible(false)}
         >
           <View style={styles.modalOverlay}>
@@ -1323,7 +1400,7 @@ export default function HomeScreen() {
             <View style={[styles.modalContent, { paddingBottom: 20 + insets.bottom }]}>
               <View style={styles.modalHeader}>
                 <Text style={styles.modalTitle} accessibilityRole="header">
-                  Liturgia do Dia
+                  Liturgia do dia
                 </Text>
                 <IconButton
                   icon="times"
@@ -1663,7 +1740,7 @@ export default function HomeScreen() {
         <Modal
           visible={showCommunityPicker}
           transparent
-          animationType="fade"
+          animationType={pickerModalAnimation}
           onRequestClose={() => setShowCommunityPicker(false)}
         >
           <Pressable
@@ -1733,7 +1810,7 @@ export default function HomeScreen() {
                       {link.isPrimary ? ' (principal)' : ''}
                     </Text>
                     {link.community.parish?.name ? (
-                      <Text style={{ fontSize: 12, color: colors.textSecondary }} numberOfLines={1}>
+                      <Text style={{ fontSize: FONT_SIZE.caption, color: colors.textSecondary }} numberOfLines={1}>
                         {link.community.parish.name}
                       </Text>
                     ) : null}
@@ -1859,10 +1936,10 @@ export default function HomeScreen() {
                 <FontAwesome5 name="book-open" size={13} color={colors.primary} />
                 <Text style={styles.pendRowText}>
                   Catequese: {[
-                    overview.catechesis.pendingApprovals ? `${overview.catechesis.pendingApprovals} inscrição(ões)` : '',
-                    overview.catechesis.documentsToReview ? `${overview.catechesis.documentsToReview} documento(s)` : '',
-                    overview.catechesis.unreadFamilyMessages ? `${overview.catechesis.unreadFamilyMessages} mensagem(ns)` : '',
-                    overview.catechesis.sessionsWithoutAttendance ? `${overview.catechesis.sessionsWithoutAttendance} chamada(s) em aberto` : '',
+                    overview.catechesis.pendingApprovals ? countLabel(overview.catechesis.pendingApprovals, 'inscrição', 'inscrições') : '',
+                    overview.catechesis.documentsToReview ? countLabel(overview.catechesis.documentsToReview, 'documento', 'documentos') : '',
+                    overview.catechesis.unreadFamilyMessages ? countLabel(overview.catechesis.unreadFamilyMessages, 'mensagem', 'mensagens') : '',
+                    overview.catechesis.sessionsWithoutAttendance ? countLabel(overview.catechesis.sessionsWithoutAttendance, 'chamada em aberto', 'chamadas em aberto') : '',
                   ].filter(Boolean).join(' · ')}
                 </Text>
                 <FontAwesome5 name="chevron-right" size={12} color={colors.textTertiary} />
@@ -1878,8 +1955,8 @@ export default function HomeScreen() {
                 <Text style={styles.pendRowText}>
                   Escalas: {[
                     overview.schedules.pendingResponses ? `${overview.schedules.pendingResponses} sem resposta` : '',
-                    overview.schedules.declinedToReplace ? `${overview.schedules.declinedToReplace} recusa(s) a substituir` : '',
-                    overview.swaps.pending ? `${overview.swaps.pending} troca(s)` : '',
+                    overview.schedules.declinedToReplace ? countLabel(overview.schedules.declinedToReplace, 'recusa a substituir', 'recusas a substituir') : '',
+                    overview.swaps.pending ? countLabel(overview.swaps.pending, 'troca', 'trocas') : '',
                   ].filter(Boolean).join(' · ')}
                 </Text>
                 <FontAwesome5 name="chevron-right" size={12} color={colors.textTertiary} />
@@ -1894,8 +1971,8 @@ export default function HomeScreen() {
                 <FontAwesome5 name="users" size={13} color={colors.primary} />
                 <Text style={styles.pendRowText}>
                   Comunidade: {[
-                    overview.pastorals.joinRequests ? `${overview.pastorals.joinRequests} pedido(s) para entrar em pastoral (aprovar na web)` : '',
-                    overview.canModeratePrayers !== false && overview.prayers.pendingModeration ? `${overview.prayers.pendingModeration} oração(ões) para moderar (web)` : '',
+                    overview.pastorals.joinRequests ? `${countLabel(overview.pastorals.joinRequests, 'pedido', 'pedidos')} para entrar em pastoral (aprovar no painel web)` : '',
+                    overview.canModeratePrayers !== false && overview.prayers.pendingModeration ? `${countLabel(overview.prayers.pendingModeration, 'pedido de oração', 'pedidos de oração')} para moderar (no painel web)` : '',
                   ].filter(Boolean).join(' · ')}
                 </Text>
                 <FontAwesome5 name="chevron-right" size={12} color={colors.textTertiary} />
@@ -2027,7 +2104,7 @@ export default function HomeScreen() {
                 accessibilityLabel={
                   allMassSchedulesFavorited
                     ? 'Remover todos os horários desta aba dos favoritos'
-                    : 'Favoritar todos os horários desta aba'
+                    : 'Favoritar todos os horários desta aba e ser avisado antes de cada um'
                 }
               >
                 <Text style={styles.sectionLink}>
@@ -2122,7 +2199,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       alignItems: 'center',
       justifyContent: 'center',
     },
-    heroBellBadgeText: { color: colors.onFill, fontWeight: '800', fontSize: 11 },
+    heroBellBadgeText: { color: colors.onFill, fontWeight: '800', fontSize: FONT_SIZE.badge },
     heroAvatar: {
       width: 52,
       height: 52,
@@ -2157,7 +2234,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderColor: 'rgba(255,255,255,0.6)',
     },
     heroLiturgyText: {
-      fontSize: 12.5,
+      fontSize: FONT_SIZE.caption,
       fontWeight: '600',
       color: '#fff',
       flexShrink: 1,
@@ -2214,7 +2291,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 6,
     },
     quickLabel: {
-      fontSize: 12.5,
+      fontSize: FONT_SIZE.caption,
       fontWeight: '600',
       color: colors.textSecondary,
       textAlign: 'center',
@@ -2234,14 +2311,14 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     pendTitle: { fontSize: 15, fontWeight: '800', color: colors.text },
     pendBadge: {
       minWidth: 26,
-      height: 26,
+      minHeight: 26,
       borderRadius: 13,
       backgroundColor: colors.errorFill,
       alignItems: 'center',
       justifyContent: 'center',
       paddingHorizontal: 8,
     },
-    pendBadgeText: { color: colors.onFill, fontWeight: '800', fontSize: 12.5 },
+    pendBadgeText: { color: colors.onFill, fontWeight: '800', fontSize: FONT_SIZE.caption },
     pendRow: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -2337,7 +2414,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       lineHeight: 26,
     },
     nextMassMonth: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '700',
       color: colors.onPrimary,
     },
@@ -2356,7 +2433,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 5,
     },
     nextMassBadgeText: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '700',
       color: colors.primary,
     },
@@ -2418,7 +2495,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.highlightLight,
     },
     cardHeaderActionText: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '600',
       color: colors.highlight,
     },
@@ -2442,7 +2519,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingVertical: 3,
     },
     clergyLabelText: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '800',
       color: colors.onPrimary,
     },
@@ -2459,12 +2536,12 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingVertical: 3,
     },
     clergyBadgeText: {
-      fontSize: 10,
+      fontSize: FONT_SIZE.caption,
       fontWeight: '600',
       color: colors.highlight,
     },
     clergyMeta: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.caption,
       color: colors.textSecondary,
       marginTop: 2,
     },
@@ -2536,7 +2613,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.highlightLight,
     },
     massTimeDay: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.caption,
       fontWeight: '800',
       color: colors.primary,
       textTransform: 'uppercase',
@@ -2549,9 +2626,10 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginTop: 1,
     },
     massItemInfo: { flex: 1 },
+    favoriteHint: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, lineHeight: 18 },
     massItemTitle: { fontSize: 14.5, fontWeight: '600', color: colors.text },
-    massItemDay: { fontSize: 12.5, color: colors.textSecondary, marginTop: 2 },
-    massSuspendedLine: { fontSize: 12.5, color: colors.error, marginTop: 3, fontWeight: '600' },
+    massItemDay: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 2 },
+    massSuspendedLine: { fontSize: FONT_SIZE.caption, color: colors.error, marginTop: 3, fontWeight: '600' },
     massSuspendedBadge: {
       alignSelf: 'flex-start',
       marginTop: 5,
@@ -2560,7 +2638,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 6,
       backgroundColor: colors.error + '1F',
     },
-    massSuspendedBadgeText: { fontSize: 12.5, fontWeight: '800', color: colors.error },
+    massSuspendedBadgeText: { fontSize: FONT_SIZE.caption, fontWeight: '800', color: colors.error },
     suspendedBox: {
       flexDirection: 'row',
       alignItems: 'flex-start',
@@ -2585,7 +2663,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderWidth: 1,
       borderColor: colors.success + '55',
     },
-    liveBoxKicker: { fontSize: 12.5, fontWeight: '800', color: colors.success, textTransform: 'uppercase' },
+    liveBoxKicker: { fontSize: FONT_SIZE.caption, fontWeight: '800', color: colors.success, textTransform: 'uppercase' },
     liveBoxText: { fontSize: 15, fontWeight: '700', color: colors.text, lineHeight: 21 },
     liveBadge: {
       alignSelf: 'flex-start',
@@ -2599,7 +2677,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.success + '1F',
     },
     liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: colors.success },
-    liveBadgeText: { fontSize: 12.5, fontWeight: '800', color: colors.success },
+    liveBadgeText: { fontSize: FONT_SIZE.caption, fontWeight: '800', color: colors.success },
     fixedTabs: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 10 },
     fixedTab: {
       flexDirection: 'row',
@@ -2642,7 +2720,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginTop: 2,
     },
     massScheduleNotes: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.caption,
       color: colors.textTertiary,
       marginTop: 4,
     },
@@ -2720,18 +2798,18 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       fontWeight: '600',
     },
     liturgyReadingReference: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.caption,
       color: colors.textSecondary,
       marginTop: 2,
     },
     liturgyReadingText: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.caption,
       color: colors.textSecondary,
       lineHeight: 18,
       marginTop: 8,
     },
     liturgyReadingMuted: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.caption,
       color: colors.textTertiary,
     },
     liturgyFallbackBadge: {
@@ -2744,17 +2822,17 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.highlightLight,
     },
     liturgyFallbackText: {
-      fontSize: 10,
+      fontSize: FONT_SIZE.badge,
       color: colors.highlight,
       fontWeight: '600',
     },
     liturgyFallbackMessage: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.caption,
       color: colors.textSecondary,
       marginTop: 8,
     },
     liturgyHint: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.caption,
       color: colors.textTertiary,
       marginTop: 8,
     },
@@ -2799,7 +2877,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 6,
     },
     modalMeta: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.caption,
       color: colors.textSecondary,
       marginBottom: 12,
     },
@@ -2824,7 +2902,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 9,
     },
     modalVerseNum: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '800',
       color: colors.primary,
     },
@@ -2858,7 +2936,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       lineHeight: 22,
     },
     upcomingDateMonth: {
-      fontSize: 10,
+      fontSize: FONT_SIZE.caption,
       fontWeight: '700',
     },
     upcomingInfo: {
@@ -2871,7 +2949,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 2,
     },
     upcomingMeta: {
-      fontSize: 12.5,
+      fontSize: FONT_SIZE.caption,
       color: colors.textSecondary,
     },
     upcomingTypePill: {
@@ -2880,7 +2958,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderRadius: 999,
     },
     upcomingTypePillText: {
-      fontSize: 10,
+      fontSize: FONT_SIZE.caption,
       fontWeight: '700',
     },
   });

@@ -50,6 +50,9 @@ const canUseNativeStore = Platform.OS === 'ios' || Platform.OS === 'android';
 const digitsOf = (value?: string | null) => String(value ?? '').replace(/\D/g, '');
 /** Cancelamento do pedido de biometria (não é motivo para desativar) */
 const isCancel = (error: unknown) => /cancel/i.test(String((error as any)?.message ?? error ?? ''));
+/** Sensor bloqueado por muitas tentativas (dedo molhado, digital gasta): passa sozinho, não desativa */
+const isLockout = (error: unknown) =>
+  /lockout|locked|too many|try again later/i.test(String((error as any)?.message ?? error ?? ''));
 
 const parseCredentials = (raw: string | null): StoredCredentials | null => {
   if (!raw) return null;
@@ -241,7 +244,7 @@ export const biometricService = {
       const credentials = parseCredentials(await protectedGet(PROTECTED_KEY, prompt));
       if (credentials) return credentials;
     } catch (error) {
-      if (isCancel(error)) return null;
+      if (isCancel(error) || isLockout(error)) return null;
       // Biometria do aparelho mudou (item invalidado) ou Keystore com defeito: desativa
       await this.disable();
       return null;

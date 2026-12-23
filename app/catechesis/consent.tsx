@@ -23,7 +23,7 @@ import {
 } from '../../src/services/catechesisService';
 import { CATECHESIS_CONSENT_TEXT as T } from '../../src/constants/catechesisConsent';
 import { AUTH_WEB_URL } from '../../src/components/auth/authPalette';
-import { Button, Checkbox, ErrorState, LoadingState, RadioOption } from '../../src/components/ui';
+import { Button, Checkbox, ErrorState, FONT_SIZE, LoadingState, RadioOption } from '../../src/components/ui';
 import { maskBrDate, parseBrDate } from '../../src/utils/holidays';
 
 /**
@@ -262,11 +262,11 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       padding: 12,
     },
     whoName: { fontSize: 15.5, fontWeight: '800', color: colors.text },
-    whoMeta: { fontSize: 12.5, color: colors.textSecondary, marginTop: 2 },
+    whoMeta: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 2 },
     intro: { fontSize: 14, color: colors.text, lineHeight: 20, marginTop: 14 },
     sectionTitle: { fontSize: 14.5, fontWeight: '800', color: colors.text, marginTop: 18, marginBottom: 4 },
     body: { fontSize: 13, color: colors.textSecondary, lineHeight: 19, marginBottom: 10 },
-    hint: { fontSize: 12.5, color: colors.textSecondary, lineHeight: 18, marginBottom: 8 },
+    hint: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, lineHeight: 18, marginBottom: 8 },
     input: {
       borderWidth: 1,
       borderColor: colors.inputBorder,
@@ -286,7 +286,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.card,
     },
     optionOn: { borderColor: colors.primary, backgroundColor: colors.primary + '10' },
-    rights: { fontSize: 12.5, color: colors.textSecondary, lineHeight: 18, marginTop: 14 },
+    rights: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, lineHeight: 18, marginTop: 14 },
     links: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8 },
     link: { fontSize: 13, fontWeight: '700', color: colors.primary, textDecorationLine: 'underline' },
     linkSep: { color: colors.textTertiary },

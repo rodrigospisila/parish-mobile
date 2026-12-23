@@ -11,7 +11,16 @@ import { getNoticesLastSeenAt, markNoticesSeen } from '../src/services/notificat
 import { TITHE_HIDDEN } from '../src/config/storeRules';
 import { canCoordinateSchedules } from '../src/utils/pastoralCoordination';
 import { isTitheNotification, resolveNotificationRoute, withTapMark } from '../src/utils/notificationRoute';
-import { Chip, EmptyState, ErrorState, LoadingState, Notice, ScreenHeader } from '../src/components/ui';
+import {
+  Chip,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  Notice,
+  ScreenHeader,
+  FONT_SIZE,
+  formatRelativeDate,
+} from '../src/components/ui';
 
 /** Item da central: o servidor novo manda também a carga do push (`data`) */
 type NoticeItem = AppNotification & { data?: Record<string, unknown> | null };
@@ -36,8 +45,10 @@ const TYPE_META: Record<string, { label: string; icon: string }> = {
   TITHE: { label: 'Dízimo', icon: 'hand-holding-heart' },
 };
 
-/** Alerta de novo acesso à conta (`data.kind` security-new-device) */
+/** Alertas da própria conta (`data.kind` security-*: novo acesso, senha/e-mail/celular alterados) */
 const SECURITY_META = { label: 'Segurança', icon: 'shield-alt' };
+
+const isSecurityNotice = (notice: NoticeItem) => String(notice.data?.kind ?? '').startsWith('security-');
 
 // O endpoint aceita UM type; os grupos são filtrados aqui a partir de 'Todos'
 const FILTERS: Array<{ key: string | null; label: string; types?: string[] }> = [
@@ -49,6 +60,7 @@ const FILTERS: Array<{ key: string | null; label: string; types?: string[] }> = 
     types: ['SCHEDULE_REMINDER', 'ASSIGNMENT_CREATED', 'ASSIGNMENT_DECLINED', 'ASSIGNMENT_REPLACED', 'SCHEDULE_CANCELLED', 'TEAM_BROADCAST'],
   },
   { key: 'event', label: 'Eventos', types: ['EVENT_REMINDER'] },
+  { key: 'parish', label: 'Paróquia', types: ['NEWS', 'URGENT_NOTICE', 'CLERGY_MESSAGE'] },
 ];
 
 /** Central de avisos: tudo que chegou por push, para reler com calma. */
@@ -90,7 +102,12 @@ export default function NotificationsScreen() {
   // No iOS o dízimo fica escondido (TITHE_HIDDEN): os avisos dele também
   const allowed = TITHE_HIDDEN ? items.filter((notice) => !isTitheNotification(notice.data, notice.type)) : items;
   const activeTypes = FILTERS.find((option) => option.key === filter)?.types;
-  const visible = activeTypes ? allowed.filter((notice) => activeTypes.includes(notice.type)) : allowed;
+  // Os alertas da conta também chegam como URGENT_NOTICE, mas não são da paróquia
+  const visible = activeTypes
+    ? allowed.filter(
+        (notice) => activeTypes.includes(notice.type) && !(filter === 'parish' && isSecurityNotice(notice)),
+      )
+    : allowed;
 
   useFocusEffect(
     useCallback(() => {
@@ -116,11 +133,10 @@ export default function NotificationsScreen() {
   };
 
   const renderNotice = (notice: NoticeItem) => {
-    // O alerta de novo acesso vai como URGENT_NOTICE: "Aviso urgente" assustava a cada login
-    const meta =
-      notice.data?.kind === 'security-new-device'
-        ? SECURITY_META
-        : (TYPE_META[notice.type ?? ''] ?? { label: 'Aviso', icon: 'bell' });
+    // Os alertas da conta vão como URGENT_NOTICE: "Aviso urgente" assustava a cada login
+    const meta = isSecurityNotice(notice)
+      ? SECURITY_META
+      : (TYPE_META[notice.type ?? ''] ?? { label: 'Aviso', icon: 'bell' });
     const isNew = lastSeenAt > 0 && new Date(notice.createdAt).getTime() > lastSeenAt;
     const target = targetOf(notice);
     const content = (
@@ -131,12 +147,7 @@ export default function NotificationsScreen() {
           </View>
           <Text style={styles.cardTitle}>{notice.title}</Text>
           {isNew ? <Text style={styles.newBadge}>Novo</Text> : null}
-          <Text style={styles.cardDate}>
-            {new Date(notice.createdAt).toLocaleDateString('pt-BR', {
-              day: '2-digit',
-              month: '2-digit',
-            })}
-          </Text>
+          <Text style={styles.cardDate}>{formatRelativeDate(notice.createdAt)}</Text>
         </View>
         <Text style={styles.cardBody}>{notice.body}</Text>
         <View style={styles.cardBottom}>
@@ -268,7 +279,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     cardTitle: { flex: 1, fontSize: 15, fontWeight: '700', color: colors.text },
     newBadge: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '800',
       color: colors.onPrimary,
       backgroundColor: colors.primary,

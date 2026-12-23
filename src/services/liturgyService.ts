@@ -1,5 +1,6 @@
 // USE_MOCK de config/api: só vale em desenvolvimento (nunca num build/OTA de produção)
 import api, { USE_MOCK, getErrorMessage } from '../config/api';
+import { format } from 'date-fns';
 import { readCache, writeCache } from '../utils/offlineCache';
 
 export interface LiturgyReading {
@@ -39,15 +40,19 @@ const buildMockLiturgy = (date: string): LiturgyData => ({
   },
 });
 
+/**
+ * "Hoje" é o dia LOCAL do aparelho: `/liturgy/today` segue o relógio de Brasília
+ * e, no AC/AM/MT/MS/RO/RR, entre 22h/23h e a meia-noite já traria a de amanhã.
+ */
 export const getTodayLiturgy = async (): Promise<LiturgyData> => {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = format(new Date(), 'yyyy-MM-dd');
 
   if (USE_MOCK) {
     return buildMockLiturgy(today);
   }
 
   try {
-    const response = await api.get<LiturgyData>('/liturgy/today');
+    const response = await api.get<LiturgyData>(`/liturgy/${today}`);
     return response.data;
   } catch (error) {
     throw new Error(getErrorMessage(error));
@@ -58,8 +63,9 @@ const TODAY_CACHE_KEY = 'liturgy:today';
 
 /**
  * Liturgia de hoje com cópia no aparelho (uma só, a do último dia carregado).
- * `dayKey` é o dia LOCAL do pedido (aaaa-mm-dd): a cópia só vale se for desse
- * mesmo dia — leitura de ontem nunca aparece como a de hoje. Na falha sem cópia
+ * `dayKey` é o dia LOCAL do pedido (aaaa-mm-dd), e é ele que vai ao servidor
+ * (`/liturgy/aaaa-mm-dd`, não `/today`, que segue Brasília). A cópia só vale se
+ * for desse mesmo dia — leitura de ontem nunca aparece como a de hoje. Na falha sem cópia
  * do dia, relança o erro original (a tela escolhe o texto).
  */
 export const getTodayLiturgyWithCache = async (
@@ -70,7 +76,7 @@ export const getTodayLiturgyWithCache = async (
   }
 
   try {
-    const response = await api.get<LiturgyData>('/liturgy/today');
+    const response = await api.get<LiturgyData>(`/liturgy/${dayKey}`);
     await writeCache(TODAY_CACHE_KEY, { day: dayKey, data: response.data });
     return { data: response.data, fromCache: false };
   } catch (error) {

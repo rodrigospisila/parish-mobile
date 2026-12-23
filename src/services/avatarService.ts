@@ -42,6 +42,15 @@ export const hasAvatar = async (userId: string): Promise<boolean | null> => {
   }
 };
 
+/**
+ * Para o <Image> que recebeu 401: ele baixa a foto fora do axios e, com o token
+ * vencido (app reaberto depois de horas), não renova a sessão sozinho. O HEAD
+ * passa pelo interceptor (que renova o token no 401) e devolve o cabeçalho
+ * novo; null quando não há foto ou a sessão não pôde ser renovada.
+ */
+export const refreshAvatarAuthHeader = async (userId: string): Promise<Record<string, string> | null> =>
+  (await hasAvatar(userId)) ? getAuthHeader() : null;
+
 export const uploadMyAvatar = async (asset: {
   uri: string;
   mimeType?: string | null;

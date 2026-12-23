@@ -32,9 +32,9 @@ import { useColors } from '../src/context/ThemeContext';
 import { useAuth } from '../src/context/AuthContext';
 import { usePlanLock } from '../src/context/EntitlementsContext';
 import { PlanLockedScreen } from '../src/components/PlanLockedState';
-import { Button, switchColors } from '../src/components/ui';
+import { Button, ChoiceSheet, ErrorState, FONT_SIZE, Notice, formatBRL, switchColors } from '../src/components/ui';
 import { getParishById } from '../src/services/churchService';
-import { type ParishContact, hasParishContact, openParishContact } from '../src/config/links';
+import { type ParishContact, hasParishContact, parishContactOptions } from '../src/config/links';
 import {
   MyTithe,
   TitheIntent,
@@ -45,6 +45,7 @@ import {
   TitheCampaign,
   TithePreferences,
   PublishedStatement,
+  TitheApiError,
   STATUS_LABELS,
   SCHEDULE_STATUS_LABELS,
   PAYMENT_METHOD_LABELS,
@@ -71,6 +72,8 @@ import {
   getPublishedStatements,
   shareStatementPdf,
   isFinancialRole,
+  isMemberRequiredError,
+  contributionMethodLabel,
 } from '../src/services/titheService';
 
 const PRESETS = [20, 50, 100, 200];
@@ -121,7 +124,7 @@ const dateTimeBR = (iso: string) =>
 const dateBR = (iso: string | null | undefined) =>
   iso ? new Date(iso).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' }) : '—';
 
-const money = (value: number) => `R$ ${value.toFixed(2).replace('.', ',')}`;
+const money = formatBRL;
 /** Saldo negativo com o sinal antes do R$ ("−R$ 150,00") em vez do "R$ -150,00" cru */
 const balanceText = (value: number) => (value < 0 ? `−${money(-value)}` : money(value));
 const decimalBR = (value: number) => value.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -198,6 +201,10 @@ function TitheScreen() {
   const [data, setData] = useState<MyTithe | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  // Falha ao carregar fica na tela (card com "Tentar de novo"), sem Alert a cada vez que a tela ganha foco
+  const [loadError, setLoadError] = useState<TitheApiError | null>(null);
+  const memberRequired = !data && isMemberRequiredError(loadError);
+  const [contactMenu, setContactMenu] = useState(false);
   // Dízimo fora do plano da paróquia: estado calmo no lugar do Alert de erro.
   // (O acompanhamento de uma contribuição já criada continua aberto no servidor.)
   const reloadOnRecheck = useRef<() => void>(() => undefined);
@@ -250,13 +257,14 @@ function TitheScreen() {
   const contributeY = useRef(0);
   /** Com campanha escolhida, a contribuição é sempre oferta (o backend também força) */
   const effectiveKind: TitheIntentKind = campaignTarget ? 'OFFERING' : kind;
-  // Paróquia sem dízimo pelo app: contato da secretaria, para o fiel não ficar sem caminho
+  // Paróquia sem dízimo pelo app ou conta sem cadastro de membro: contato da secretaria, para o fiel não ficar sem caminho
   const [parishContact, setParishContact] = useState<ParishContact | null>(null);
   const titheOffParishId = data?.parish && !data.parish.titheEnabled ? data.parish.id : null;
+  const contactParishId = titheOffParishId ?? (memberRequired ? (user?.parishId ?? null) : null);
   useEffect(() => {
-    if (!titheOffParishId) return;
+    if (!contactParishId) return;
     let alive = true;
-    getParishById(titheOffParishId)
+    getParishById(contactParishId)
       .then((info) => {
         if (alive) setParishContact({ phone: info?.phone, email: info?.email });
       })
@@ -264,7 +272,7 @@ function TitheScreen() {
     return () => {
       alive = false;
     };
-  }, [titheOffParishId]);
+  }, [contactParishId]);
 
   const load = useCallback(async (refresh = false) => {
     if (refresh) setIsRefreshing(true);
@@ -282,6 +290,7 @@ function TitheScreen() {
         ),
       ]);
       setData(result);
+      setLoadError(null);
       trackPlan(null);
       if (statementList) setStatements(statementList);
       if (campaignList) {
@@ -299,7 +308,7 @@ function TitheScreen() {
         setAmountText(String(result.suggestedAmount.toFixed(2)).replace('.', ','));
       }
     } catch (error: any) {
-      if (!trackPlan(error)) Alert.alert('Dízimo', error?.message ?? 'Não foi possível carregar.');
+      if (!trackPlan(error)) setLoadError(error as TitheApiError);
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
@@ -1081,10 +1090,52 @@ function TitheScreen() {
             <FontAwesome5 name="chevron-right" size={14} color={colors.textTertiary} />
           </TouchableOpacity>
         )}
+        {data && loadError ? (
+          <Notice
+            tone="warning"
+            message={`Não foi possível atualizar agora. ${loadError.message}`}
+            actionLabel="Tentar de novo"
+            onAction={() => void load(true)}
+            style={{ marginBottom: 12 }}
+          />
+        ) : null}
         {isLoading ? (
           <ActivityIndicator size="large" color={colors.primary} style={{ marginTop: 40 }} />
         ) : !data ? (
-          <Text style={styles.emptyText}>Não foi possível carregar.</Text>
+          memberRequired ? (
+            <View style={styles.card}>
+              <Text style={styles.cardTitle} accessibilityRole="header">
+                Falta o seu cadastro de membro
+              </Text>
+              <Text style={styles.cardBody}>
+                Para contribuir pelo app, a secretaria da paróquia precisa ligar a sua conta ao seu cadastro de membro.
+                Fale com a secretaria e, depois, toque em “Tentar de novo”.
+              </Text>
+              {parishContact && hasParishContact(parishContact) ? (
+                <Button
+                  label="Falar com a secretaria"
+                  icon="phone"
+                  variant="secondary"
+                  onPress={() => setContactMenu(true)}
+                  style={{ marginTop: 14 }}
+                />
+              ) : null}
+              <Button
+                label="Tentar de novo"
+                busyLabel="Carregando…"
+                loading={isRefreshing}
+                onPress={() => void load(true)}
+                style={{ marginTop: 10 }}
+              />
+            </View>
+          ) : (
+            <ErrorState
+              compact
+              message={loadError?.message}
+              onRetry={() => void load(true)}
+              retrying={isRefreshing}
+            />
+          )
         ) : !enabled ? (
           <View style={styles.card}>
             <Text style={styles.cardTitle}>{parish?.name ?? 'Sua paróquia'}</Text>
@@ -1097,7 +1148,7 @@ function TitheScreen() {
                 label="Falar com a secretaria"
                 icon="phone"
                 variant="secondary"
-                onPress={() => openParishContact(parishContact)}
+                onPress={() => setContactMenu(true)}
                 style={{ marginTop: 14 }}
               />
             ) : null}
@@ -1518,10 +1569,12 @@ function TitheScreen() {
                   </View>
                 )
               ) : null}
-              <Text style={styles.hint}>
-                Prefere não depender de lembrete? No seu banco, agende um Pix mensal para a chave da paróquia usando o
-                seu QR fixo abaixo.
-              </Text>
+              {data.persistentQrAvailable ? (
+                <Text style={styles.hint}>
+                  Prefere não depender de lembrete? No seu banco, agende um Pix mensal para a chave da paróquia usando o
+                  seu QR fixo abaixo.
+                </Text>
+              ) : null}
             </View>
 
             {data.persistentQrAvailable && (
@@ -1630,7 +1683,7 @@ function TitheScreen() {
                   <View key={contribution.id} style={styles.intentRow}>
                     <Text style={styles.intentTitle}>{monthLabel(contribution.referenceMonth)}</Text>
                     <Text style={styles.intentMeta}>
-                      {money(contribution.amount)} · {contribution.method}
+                      {money(contribution.amount)} · {contributionMethodLabel(contribution.method)}
                     </Text>
                   </View>
                 ))
@@ -1640,6 +1693,14 @@ function TitheScreen() {
           </>
         )}
       </ScrollView>
+
+      <ChoiceSheet
+        visible={contactMenu}
+        onClose={() => setContactMenu(false)}
+        title="Falar com a secretaria"
+        message="Como prefere entrar em contato?"
+        options={parishContact ? parishContactOptions(parishContact) : []}
+      />
 
       {/* Cobrança gerada: Pix (QR + copia e cola), cartão (página do Asaas) ou boleto (linha digitável + PDF) */}
       <Modal visible={!!active} transparent animationType="fade" onRequestClose={() => setActive(null)}>
@@ -2150,7 +2211,6 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     headerBtn: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
     headerTitle: { fontSize: 17, fontWeight: '800', color: colors.text },
     scroll: { padding: 16, paddingBottom: 40, gap: 12 },
-    emptyText: { fontSize: 14, color: colors.textSecondary, textAlign: 'center', marginTop: 40 },
     card: {
       backgroundColor: colors.card,
       borderRadius: 14,
@@ -2161,9 +2221,9 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     cardTitle: { fontSize: 16, fontWeight: '800', color: colors.text },
     cardBody: { fontSize: 14, color: colors.textSecondary, lineHeight: 20 },
-    meta: { fontSize: 12, color: colors.textTertiary, fontWeight: '600' },
+    meta: { fontSize: FONT_SIZE.caption, color: colors.textTertiary, fontWeight: '600' },
     sectionTitle: { fontSize: 14.5, fontWeight: '800', color: colors.text, marginBottom: 2 },
-    label: { fontSize: 12, fontWeight: '700', color: colors.textTertiary, textTransform: 'uppercase', marginTop: 4 },
+    label: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.textTertiary, textTransform: 'uppercase', marginTop: 4 },
     rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
     rowGap: { flexDirection: 'row', gap: 8, marginTop: 4 },
     kindRow: { flexDirection: 'row', gap: 8, flexWrap: 'wrap' },
@@ -2187,7 +2247,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       justifyContent: 'center',
     },
     kindChipOn: { borderColor: colors.primary, backgroundColor: colors.primary + '18' },
-    kindChipText: { fontSize: 12.5, fontWeight: '600', color: colors.textSecondary },
+    kindChipText: { fontSize: FONT_SIZE.caption, fontWeight: '600', color: colors.textSecondary },
     kindChipTextOn: { color: colors.primary },
     anonRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4, minHeight: 44 },
     anonText: { flex: 1, fontSize: 13, color: colors.text },
@@ -2237,7 +2297,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     secondaryBtnText: { color: colors.success, fontWeight: '800', fontSize: 14.5 },
     secondaryBtnSm: { borderWidth: 1, borderColor: colors.primary, borderRadius: 10, paddingVertical: 9, paddingHorizontal: 12, alignItems: 'center' },
     secondaryBtnSmText: { color: colors.primary, fontWeight: '700', fontSize: 13 },
-    hint: { fontSize: 12, color: colors.textTertiary, lineHeight: 17 },
+    hint: { fontSize: FONT_SIZE.small, color: colors.textTertiary, lineHeight: 20 },
     intentRow: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -2248,11 +2308,11 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderTopColor: colors.border,
     },
     intentTitle: { fontSize: 14, fontWeight: '700', color: colors.text },
-    intentMeta: { fontSize: 12, color: colors.textSecondary, marginTop: 2 },
+    intentMeta: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 2 },
     statusRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-    intentMethod: { fontSize: 11, fontWeight: '700', color: colors.textTertiary },
-    providerHint: { fontSize: 11, fontWeight: '700', color: colors.warning, textAlign: 'right', maxWidth: 170 },
-    badge: { fontSize: 11, fontWeight: '800', borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3, overflow: 'hidden' },
+    intentMethod: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.textTertiary },
+    providerHint: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.warning, textAlign: 'right', maxWidth: 170 },
+    badge: { fontSize: FONT_SIZE.badge, fontWeight: '800', borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3, overflow: 'hidden' },
     badge_CREATED: { backgroundColor: colors.border, color: colors.textSecondary },
     badge_DECLARED: { backgroundColor: colors.warning + '1F', color: colors.warning },
     badge_CONFIRMED: { backgroundColor: colors.success + '1F', color: colors.success },
@@ -2262,23 +2322,23 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     sbadge_PAUSED: { backgroundColor: colors.border, color: colors.textSecondary },
     sbadge_CANCELLED: { backgroundColor: colors.error + '1F', color: colors.error },
     sbadge_FAILED: { backgroundColor: colors.error + '1F', color: colors.error },
-    link: { fontSize: 12.5, fontWeight: '700', color: colors.primary, marginTop: 2 },
-    notice: { fontSize: 12.5, fontWeight: '600', color: colors.textSecondary, lineHeight: 18, marginTop: 2 },
-    expiredHint: { fontSize: 12.5, fontWeight: '700', color: colors.error },
+    link: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.primary, marginTop: 2 },
+    notice: { fontSize: FONT_SIZE.small, fontWeight: '600', color: colors.textSecondary, lineHeight: 20, marginTop: 2 },
+    expiredHint: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.error },
     expiredText: { textAlign: 'center', fontSize: 13, color: colors.error, marginTop: 12, fontWeight: '700' },
     btnDisabled: { opacity: 0.45 },
     overlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', padding: 18 },
     sheet: { backgroundColor: colors.card, borderRadius: 18, padding: 18, maxHeight: '92%' },
     sheetTitle: { fontSize: 18, fontWeight: '800', color: colors.text, textAlign: 'center' },
-    sheetMeta: { fontSize: 12, color: colors.textSecondary, textAlign: 'center', marginTop: 2, marginBottom: 8 },
+    sheetMeta: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, textAlign: 'center', marginTop: 2, marginBottom: 8 },
     beneficiary: { backgroundColor: colors.surface, borderRadius: 10, padding: 10, marginBottom: 10, gap: 2 },
-    beneficiaryLabel: { fontSize: 11, fontWeight: '700', color: colors.textTertiary, textTransform: 'uppercase' },
-    beneficiaryText: { fontSize: 12.5, color: colors.text },
+    beneficiaryLabel: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.textTertiary, textTransform: 'uppercase' },
+    beneficiaryText: { fontSize: FONT_SIZE.caption, color: colors.text },
     qr: { width: 230, height: 230, alignSelf: 'center', backgroundColor: '#fff', borderRadius: 12 },
-    codeLabel: { fontSize: 11.5, fontWeight: '700', color: colors.textTertiary, marginTop: 12, textTransform: 'uppercase' },
-    code: { fontSize: 11, color: colors.text, backgroundColor: colors.surface, borderRadius: 8, padding: 8, marginTop: 4 },
+    codeLabel: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.textTertiary, marginTop: 12, textTransform: 'uppercase' },
+    code: { fontSize: FONT_SIZE.caption, color: colors.text, backgroundColor: colors.surface, borderRadius: 8, padding: 8, marginTop: 4 },
     declared: { textAlign: 'center', fontSize: 13, color: colors.warning, marginTop: 12, fontWeight: '600' },
-    cancelLink: { textAlign: 'center', fontSize: 12.5, color: colors.textTertiary, marginTop: 12, textDecorationLine: 'underline' },
+    cancelLink: { textAlign: 'center', fontSize: FONT_SIZE.caption, color: colors.textTertiary, marginTop: 12, textDecorationLine: 'underline' },
     closeBtn: { alignItems: 'center', paddingVertical: 10, marginTop: 6 },
     closeBtnText: { color: colors.textSecondary, fontWeight: '700' },
     // Campanhas e fundos
@@ -2295,22 +2355,22 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingHorizontal: 12,
       paddingVertical: 6,
     },
-    targetChipText: { flexShrink: 1, fontSize: 12.5, fontWeight: '700', color: colors.primary },
+    targetChipText: { flexShrink: 1, fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.primary },
     targetChipClose: { fontSize: 13, fontWeight: '800', color: colors.primary },
     campaign: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border, paddingTop: 10, gap: 6 },
     campaignName: { flex: 1, fontSize: 14.5, fontWeight: '800', color: colors.text },
-    tag: { fontSize: 10.5, fontWeight: '800', borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3, overflow: 'hidden', textTransform: 'uppercase' },
+    tag: { fontSize: FONT_SIZE.badge, fontWeight: '800', borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3, overflow: 'hidden', textTransform: 'uppercase' },
     tagCampaign: { backgroundColor: colors.primary + '18', color: colors.primary },
     tagFund: { backgroundColor: colors.success + '1F', color: colors.success },
     progressTrack: { height: 8, borderRadius: 999, backgroundColor: colors.border, overflow: 'hidden', marginTop: 2 },
     progressFill: { height: '100%', borderRadius: 999, backgroundColor: colors.success },
     campaignRaised: { fontSize: 13, fontWeight: '700', color: colors.text },
-    campaignMine: { fontSize: 12.5, fontWeight: '700', color: colors.success },
-    campaignPledge: { fontSize: 12.5, fontWeight: '600', color: colors.textSecondary },
+    campaignMine: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.success },
+    campaignPledge: { fontSize: FONT_SIZE.caption, fontWeight: '600', color: colors.textSecondary },
     campaignActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 2 },
     primaryBtnSm: { backgroundColor: colors.primary, borderRadius: 10, paddingVertical: 9, paddingHorizontal: 14, alignItems: 'center', justifyContent: 'center' },
     primaryBtnSmText: { color: colors.onPrimary, fontWeight: '800', fontSize: 13 },
-    intentCampaign: { fontSize: 12, fontWeight: '600', color: colors.primary, marginTop: 2 },
+    intentCampaign: { fontSize: FONT_SIZE.caption, fontWeight: '600', color: colors.primary, marginTop: 2 },
     pledgeInput: {
       borderWidth: 1,
       borderColor: colors.border,
@@ -2341,7 +2401,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     statementScope: { flexShrink: 1, maxWidth: '55%' },
     statementTotals: { flexDirection: 'row', gap: 8 },
     statementTotal: { flex: 1, backgroundColor: colors.surface, borderRadius: 10, padding: 8, gap: 2 },
-    statementTotalLabel: { fontSize: 10.5, fontWeight: '700', color: colors.textTertiary, textTransform: 'uppercase' },
+    statementTotalLabel: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.textTertiary, textTransform: 'uppercase' },
     statementTotalValue: { fontSize: 13, fontWeight: '800', color: colors.text },
     statementIncome: { color: colors.success },
     statementExpense: { color: colors.error },

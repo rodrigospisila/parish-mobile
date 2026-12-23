@@ -39,7 +39,9 @@ import {
 } from '../../src/services/catechesisService';
 import { CATECHESIS_CONSENT_TEXT } from '../../src/constants/catechesisConsent';
 import { AUTH_WEB_URL } from '../../src/components/auth/authPalette';
-import { Button, Checkbox, Chip, ChoiceSheet, ErrorState, IconButton, RadioOption } from '../../src/components/ui';
+import { Button, Checkbox, Chip, ChoiceSheet, ErrorState, FONT_SIZE, IconButton, RadioOption } from '../../src/components/ui';
+import { countLabel } from '../../src/types';
+import { useModalAnimation } from '../../src/hooks/useReduceMotion';
 
 const WEEKDAYS = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
 
@@ -101,6 +103,8 @@ export default function CatechesisApplyScreen() {
   // Reinscrição: chega com ?memberId= para já selecionar o catequizando
   const { memberId: presetMemberId } = useLocalSearchParams<{ memberId?: string }>();
   const styles = createStyles(colors);
+  // Modais respeitam "Reduzir movimento" do celular
+  const fadeAnimation = useModalAnimation('fade');
 
   const [classes, setClasses] = useState<CatechesisOpenClass[]>([]);
   const [dependents, setDependents] = useState<MyDependent[]>([]);
@@ -298,7 +302,7 @@ export default function CatechesisApplyScreen() {
         }
       }
 
-      const docsLine = sent > 0 ? ` ${sent} documento(s)/declaração(ões) enviados junto.` : '';
+      const docsLine = sent > 0 ? ` Documentação enviada junto: ${countLabel(sent, 'item', 'itens')}.` : '';
       const failLine = failures.length
         ? ` Atenção: ${failures.join(', ')} ${failures.length === 1 ? 'não foi enviado' : 'não foram enviados'} — reenvie pelo cartão da matrícula, na tela Catequese.`
         : '';
@@ -797,7 +801,7 @@ export default function CatechesisApplyScreen() {
       />
 
       {/* Batismo em outra denominação: informar qual */}
-      <Modal visible={!!denomFor} transparent animationType="fade" onRequestClose={() => setDenomFor(null)}>
+      <Modal visible={!!denomFor} transparent animationType={fadeAnimation} onRequestClose={() => setDenomFor(null)}>
         <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <Pressable style={styles.denomOverlay} onPress={() => setDenomFor(null)}>
             <Pressable style={styles.denomSheet} onPress={() => {}}>
@@ -870,8 +874,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     classCardSelected: { borderColor: colors.primary, backgroundColor: `${colors.primary}10` },
     className: { fontSize: 15, fontWeight: '700', color: colors.text },
-    classMeta: { fontSize: 12.5, color: colors.textSecondary, marginTop: 2 },
-    classSpots: { fontSize: 12, fontWeight: '700', color: colors.primary, marginTop: 3 },
+    classMeta: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 2 },
+    classSpots: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.primary, marginTop: 3 },
     whoRow: {
       backgroundColor: colors.card,
       borderRadius: 10,
@@ -885,7 +889,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     whoSelected: { borderColor: colors.primary, backgroundColor: `${colors.primary}10` },
     whoText: { fontSize: 14.5, fontWeight: '600', color: colors.text },
     newChildBox: { marginTop: 4, marginBottom: 4, gap: 4 },
-    fieldLabel: { fontSize: 12.5, fontWeight: '700', color: colors.textSecondary, marginTop: 6 },
+    fieldLabel: { fontSize: FONT_SIZE.caption, fontWeight: '700', color: colors.textSecondary, marginTop: 6 },
     input: {
       borderWidth: 1,
       borderColor: colors.inputBorder,
@@ -897,7 +901,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.surface,
     },
     imageConsentTitle: { fontSize: 14, fontWeight: '800', color: colors.text, marginTop: 14 },
-    imageConsentText: { fontSize: 12.5, color: colors.textSecondary, lineHeight: 18, marginTop: 4, marginBottom: 8 },
+    imageConsentText: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, lineHeight: 18, marginTop: 4, marginBottom: 8 },
     imageOption: {
       borderWidth: 1.5,
       borderColor: colors.inputBorder,
@@ -922,7 +926,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     primaryBtnText: { color: colors.onPrimary, fontSize: 15, fontWeight: '800' },
     submitBtn: { marginTop: 16 },
-    footNote: { fontSize: 12, color: colors.textTertiary, marginTop: 10, lineHeight: 17 },
+    footNote: { fontSize: FONT_SIZE.caption, color: colors.textTertiary, marginTop: 10, lineHeight: 17 },
     docReqRow: {
       backgroundColor: colors.card,
       borderRadius: 10,
@@ -932,7 +936,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 6,
     },
     docReqName: { fontSize: 14, fontWeight: '700', color: colors.text },
-    docReqRequired: { color: colors.error, fontSize: 12, fontWeight: '800' },
+    docReqRequired: { color: colors.error, fontSize: FONT_SIZE.badge, fontWeight: '800' },
     docBtnRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 },
     docBtn: {
       flexDirection: 'row',

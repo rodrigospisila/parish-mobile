@@ -11,6 +11,8 @@ import {
 } from 'react-native';
 import { FontAwesome5 } from '@expo/vector-icons';
 import type { ThemeColors } from '../../constants/Colors';
+import { useReduceMotion } from '../../hooks/useReduceMotion';
+import { FONT_SIZE } from '../ui';
 import type { MapCommunity } from '../../services/publicMapService';
 import {
   cityLine,
@@ -49,6 +51,8 @@ interface Props {
   onLayout?: (e: LayoutChangeEvent) => void;
   /** Dia pesquisado no mapa: o próximo horário desse dia fica em verde */
   day?: SearchedDay;
+  /** Linha da igreja sem horário na janela buscada (ex.: "Sem missas nos próximos 7 dias") */
+  noMassText?: string;
 }
 
 /**
@@ -72,20 +76,27 @@ export default function ChurchListPanel({
   onToggleFavorite,
   onLayout,
   day = 'all',
+  noMassText = 'Sem horários nos próximos dias',
 }: Props) {
   const styles = useMemo(() => createStyles(colors), [colors]);
+  const reduceMotion = useReduceMotion();
   const total = openHeight + bottomInset;
   const closedOffset = Math.max(0, openHeight - collapsedHeight);
   const translate = useRef(new Animated.Value(open ? 0 : closedOffset)).current;
 
   useEffect(() => {
+    // "Reduzir movimento" ligado no celular: o painel muda de posição sem animar
+    if (reduceMotion) {
+      translate.setValue(open ? 0 : closedOffset);
+      return;
+    }
     Animated.spring(translate, {
       toValue: open ? 0 : closedOffset,
       useNativeDriver: true,
       bounciness: 2,
       speed: 16,
     }).start();
-  }, [open, closedOffset, translate]);
+  }, [open, closedOffset, translate, reduceMotion]);
 
   const now = new Date();
 
@@ -133,7 +144,7 @@ export default function ChurchListPanel({
                 </Text>
               </>
             ) : (
-              <Text style={styles.rowNoMass}>Sem horários nos próximos dias</Text>
+              <Text style={styles.rowNoMass}>{noMassText}</Text>
             )}
             {c.approximate && <Text style={styles.approxTag}>aproximada</Text>}
           </View>
@@ -243,21 +254,21 @@ function createStyles(colors: ThemeColors) {
     },
     headerRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
     title: { fontSize: 16, fontWeight: '800', color: colors.text },
-    subtitle: { fontSize: 12.5, color: colors.textSecondary, marginTop: 2 },
+    subtitle: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 2 },
     row: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 11 },
     rowIcon: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
     rowName: { fontSize: 15, fontWeight: '800', color: colors.text },
-    rowSub: { fontSize: 12.5, color: colors.textSecondary, marginTop: 1 },
+    rowSub: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 1 },
     rowMass: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 3 },
     rowMassText: { fontSize: 13, color: colors.text, fontWeight: '600', flexShrink: 1 },
     rowOffText: {
-      fontSize: 12.5,
+      fontSize: FONT_SIZE.caption,
       color: colors.textTertiary,
       textDecorationLine: 'line-through',
       flexShrink: 1,
     },
     offTag: {
-      fontSize: 10.5,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '800',
       color: colors.error,
       backgroundColor: colors.error + '1F',
@@ -266,9 +277,9 @@ function createStyles(colors: ThemeColors) {
       borderRadius: 6,
       overflow: 'hidden',
     },
-    rowNoMass: { fontSize: 12.5, color: colors.textSecondary, fontStyle: 'italic' },
+    rowNoMass: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, fontStyle: 'italic' },
     approxTag: {
-      fontSize: 10.5,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '700',
       color: colors.warning,
       backgroundColor: colors.goldSoft,

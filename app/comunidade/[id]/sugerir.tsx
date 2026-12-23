@@ -31,6 +31,7 @@ import {
 import { readCache } from '../../../src/utils/offlineCache';
 import { setPostLoginRoute } from '../../../src/utils/postLoginRoute';
 import PinPickerModal, { PickedPoint } from '../../../src/components/map/PinPickerModal';
+import { FONT_SIZE } from '../../../src/components/ui';
 
 /**
  * Sugerir correção numa comunidade (pino, horários ou outras informações).
@@ -60,6 +61,8 @@ const SCHEDULE_TYPES: { key: CelebrationType; label: string }[] = [
 ];
 
 const MAX_MESSAGE = 1000;
+/** GPS de alta precisão que não responde (dentro de prédio, sinal fraco): desiste e orienta */
+const GPS_TIMEOUT_MS = 20_000;
 const draftKey = (id: string) => `@parish:suggestion-draft:${id}`;
 
 interface GpsFix {
@@ -180,7 +183,13 @@ export default function SuggestCorrectionScreen() {
         return;
       }
       // Precisão alta: a ideia é marcar a porta da igreja, não o bairro
-      const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Highest });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const pos = await Promise.race([
+        Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Highest }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('timeout')), GPS_TIMEOUT_MS);
+        }),
+      ]).finally(() => clearTimeout(timer));
       setMapPick(null);
       setGps({
         latitude: pos.coords.latitude,
@@ -188,7 +197,10 @@ export default function SuggestCorrectionScreen() {
         accuracyM: pos.coords.accuracy != null ? Math.round(pos.coords.accuracy) : null,
       });
     } catch {
-      Alert.alert('Localização', 'Não foi possível obter sua posição agora. Tente de novo em área aberta.');
+      Alert.alert(
+        'Localização',
+        'Não foi possível obter sua posição agora. Tente de novo em área aberta, ou toque em "Marcar no mapa".',
+      );
     } finally {
       setLocating(false);
     }
@@ -570,7 +582,7 @@ function createStyles(colors: ThemeColors) {
       backgroundColor: colors.highlightLight,
     },
     optionTitle: { fontSize: 14.5, fontWeight: '700', color: colors.text },
-    optionSub: { fontSize: 12.5, color: colors.textSecondary, marginTop: 1 },
+    optionSub: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 1 },
     block: { marginTop: 14 },
     gpsBtn: {
       flexDirection: 'row',
@@ -608,10 +620,10 @@ function createStyles(colors: ThemeColors) {
     },
     mapBtnText: { color: colors.primary, fontWeight: '800', fontSize: 14.5 },
     gpsText: { fontSize: 13.5, fontWeight: '700', color: colors.text },
-    gpsCoords: { fontSize: 12, color: colors.textTertiary, marginTop: 2 },
-    gpsWarn: { fontSize: 12.5, color: colors.warning, marginTop: 6, fontWeight: '600' },
-    hint: { fontSize: 12.5, color: colors.textTertiary, marginTop: 8, lineHeight: 18 },
-    hintCenter: { fontSize: 12.5, color: colors.textTertiary, marginTop: 8, textAlign: 'center' },
+    gpsCoords: { fontSize: FONT_SIZE.caption, color: colors.textTertiary, marginTop: 2 },
+    gpsWarn: { fontSize: FONT_SIZE.caption, color: colors.warning, marginTop: 6, fontWeight: '600' },
+    hint: { fontSize: FONT_SIZE.caption, color: colors.textTertiary, marginTop: 8, lineHeight: 18 },
+    hintCenter: { fontSize: FONT_SIZE.caption, color: colors.textTertiary, marginTop: 8, textAlign: 'center' },
     chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
     chip: {
       minHeight: 36,
@@ -635,7 +647,7 @@ function createStyles(colors: ThemeColors) {
       fontSize: 15,
       padding: 12,
     },
-    counter: { fontSize: 11.5, color: colors.textTertiary, textAlign: 'right', marginTop: 4 },
+    counter: { fontSize: FONT_SIZE.caption, color: colors.textTertiary, textAlign: 'right', marginTop: 4 },
     loginBox: {
       flexDirection: 'row',
       alignItems: 'flex-start',

@@ -171,11 +171,11 @@ function RootLayoutNav() {
         // Entrou a partir de uma tela pública (ex.: "Sugerir correção"):
         // volta para ela (tirando o login da pilha) em vez de ir para a Home.
         // dismissTo reaproveita a tela que ficou embaixo, com o texto digitado.
-        const returnTo = consumePostLoginRoute();
-        if (returnTo && hasCommunity) {
-          router.dismissTo(returnTo as never);
-        } else if (hasCommunity) {
-          router.replace('/(tabs)');
+        // Conta nova passa antes pelo assistente: a volta fica guardada para o fim dele.
+        if (hasCommunity) {
+          const returnTo = consumePostLoginRoute();
+          if (returnTo) router.dismissTo(returnTo as never);
+          else router.replace('/(tabs)');
         } else {
           router.replace('/select-community');
         }
@@ -185,8 +185,10 @@ function RootLayoutNav() {
         // Se não tem communityId e não está no wizard, vai para o wizard
         router.replace('/select-community');
       } else if (hasCommunity && inSelectCommunity) {
-        // Se tem communityId e está no wizard, vai para as tabs
-        router.replace('/(tabs)');
+        // Terminou o wizard: volta à tela pública de onde veio o login (se houver) ou vai para as tabs
+        const returnTo = consumePostLoginRoute();
+        if (returnTo) router.dismissTo(returnTo as never);
+        else router.replace('/(tabs)');
       }
       // Se já está nas tabs com communityId, não faz nada
     }

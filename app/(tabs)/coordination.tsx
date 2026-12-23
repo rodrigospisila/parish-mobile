@@ -38,10 +38,14 @@ import { isFinancialRole } from '../../src/services/titheService';
 import { canManageScheduleCancellations } from '../../src/services/massScheduleService';
 import { FontAwesome5 } from '@expo/vector-icons';
 import { coordinatesAnyPastoral } from '../../src/utils/pastoralCoordination';
-import { Chip, ErrorState, HIT_SLOP, MIN_TOUCH, Notice, describeLoadError } from '../../src/components/ui';
+import { Chip, ErrorState, FONT_SIZE, HIT_SLOP, MIN_TOUCH, Notice, describeLoadError } from '../../src/components/ui';
+import { countLabel } from '../../src/types';
 
 type AssignmentFilter = 'all' | 'PENDING' | 'CONFIRMED' | 'DECLINED' | 'CHECKED_IN';
-type DateRange = 'next7' | 'next30' | 'next90' | 'all';
+type DateRange = 'next7' | 'next30' | 'next90' | 'last30';
+
+/** Pendências da agenda fixa listadas antes do "Ver todas". */
+const FIXED_PENDING_PREVIEW = 6;
 
 const coordinatorRoles = [
   'SYSTEM_ADMIN',
@@ -83,6 +87,15 @@ const fixedDateLabel = (isoDate: string) => {
 // ordenar e agrupar pelo início real (no fuso do aparelho viraria a véspera)
 const startTimeOf = (schedule: CoordinatorScheduleSummary) => scheduleStartDate(schedule)?.getTime() ?? 0;
 
+/**
+ * Escala que já começou: só nela faz sentido falar em presença (a de hoje à noite,
+ * de manhã, daria 0%). Escala só com o dia começa à meia-noite e vale o dia todo.
+ */
+const hasStarted = (schedule: CoordinatorScheduleSummary, now: number) => {
+  const start = scheduleStartDate(schedule);
+  return !!start && start.getTime() <= now;
+};
+
 export default function CoordinationScreen() {
   const colors = useColors();
   const router = useRouter();
@@ -115,6 +128,7 @@ export default function CoordinationScreen() {
   // Agenda fixa sem escala (pendencias dos proximos 30 dias)
   const [fixedPending, setFixedPending] = useState<FixedPendingItem[]>([]);
   const [creatingFixedKey, setCreatingFixedKey] = useState<string | null>(null);
+  const [showAllFixed, setShowAllFixed] = useState(false);
 
   // Mesma regra da tab e do backend: papel gestor OU coordenação de alguma
   // pastoral (vice-coordenação não conta — as ações dariam 403)
@@ -132,8 +146,16 @@ export default function CoordinationScreen() {
       const to = new Date(calMonth.getFullYear(), calMonth.getMonth() + 1, 0, 23, 59, 59);
       return { from: from.toISOString(), to: to.toISOString() };
     }
-    if (dateRange === 'all') return {};
     const now = new Date();
+    // Período passado com limite: sem from/to viriam todas as escalas de meses atrás
+    if (dateRange === 'last30') {
+      const from = new Date(now);
+      from.setDate(from.getDate() - 30);
+      from.setHours(0, 0, 0, 0);
+      const to = new Date(now);
+      to.setHours(23, 59, 59, 999);
+      return { from: from.toISOString(), to: to.toISOString() };
+    }
     const from = new Date(now);
     from.setHours(0, 0, 0, 0);
     const to = new Date(now);
@@ -198,9 +220,10 @@ export default function CoordinationScreen() {
 
   const handleGenerateAllFixed = () => {
     if (visibleFixedPending.length === 0 || creatingFixedKey) return;
+    const pendingCount = visibleFixedPending.length;
     Alert.alert(
       'Gerar todas as escalas',
-      `Criar as ${visibleFixedPending.length} escala(s) pendentes da agenda fixa dos próximos 30 dias? As pastorais de cada horário serão copiadas.`,
+      `${pendingCount === 1 ? 'Criar a escala pendente' : `Criar as ${pendingCount} escalas pendentes`} da agenda fixa dos próximos 30 dias? As pastorais de cada horário serão copiadas.`,
       [
         { text: 'Cancelar', style: 'cancel' },
         {
@@ -217,8 +240,10 @@ export default function CoordinationScreen() {
               Alert.alert(
                 'Escalas criadas',
                 result.failed > 0
-                  ? `${result.created} criada(s); ${result.failed} falharam.`
-                  : `${result.created} escala(s) criada(s). Agora escale os membros de cada uma.`,
+                  ? `${countLabel(result.created, 'escala criada', 'escalas criadas')}; ${
+                      result.failed === 1 ? '1 não pôde ser criada' : `${result.failed} não puderam ser criadas`
+                    }.`
+                  : `${countLabel(result.created, 'escala criada', 'escalas criadas')}. Agora escale os membros de cada uma.`,
               );
             } catch (error: any) {
               Alert.alert('Erro', error?.message ?? 'Erro ao gerar as escalas');
@@ -232,6 +257,8 @@ export default function CoordinationScreen() {
   };
 
   const handleCreateFixedSchedule = (item: FixedPendingItem) => {
+    // Uma criação por vez (inclusive enquanto "Gerar todas" roda)
+    if (creatingFixedKey) return;
     const key = `${item.massScheduleId}-${item.date}`;
     const label = FIXED_TYPE_LABELS[item.type] ?? item.type;
     Alert.alert(
@@ -264,6 +291,9 @@ export default function CoordinationScreen() {
     );
   };
 
+  // Arredondado ao minuto: o resumo não precisa ser recalculado a cada renderização
+  const nowMinute = Math.floor(Date.now() / 60_000) * 60_000;
+
   const summary = useMemo(
     () =>
       // Escala cancelada não conta nos indicadores (continua na lista com o selo)
@@ -274,19 +304,25 @@ export default function CoordinationScreen() {
           acc.confirmed += s.counts.confirmed;
           acc.declined += s.counts.declined;
           acc.checkedIn += s.counts.checkedIn;
+          // Presença só se mede em escala que já começou: a que ainda não começou sempre daria 0%
+          if (hasStarted(s, nowMinute)) acc.startedTotal += s.counts.total;
           return acc;
         },
-        { total: 0, pending: 0, confirmed: 0, declined: 0, checkedIn: 0 },
+        { total: 0, pending: 0, confirmed: 0, declined: 0, checkedIn: 0, startedTotal: 0 },
       ),
-    [schedules],
+    [schedules, nowMinute],
   );
 
   const attendanceRate =
-    summary.total > 0 ? Math.round((summary.checkedIn / summary.total) * 100) : 0;
+    summary.startedTotal > 0 ? Math.round((summary.checkedIn / summary.startedTotal) * 100) : 0;
 
+  // Próximos dias: a mais perto primeiro; últimos 30 dias: a mais recente primeiro
   const sortedSchedules = useMemo(
-    () => schedules.slice().sort((a, b) => startTimeOf(a) - startTimeOf(b)),
-    [schedules],
+    () =>
+      schedules
+        .slice()
+        .sort((a, b) => (dateRange === 'last30' ? startTimeOf(b) - startTimeOf(a) : startTimeOf(a) - startTimeOf(b))),
+    [schedules, dateRange],
   );
 
   // ===== Calendário =====
@@ -468,7 +504,7 @@ export default function CoordinationScreen() {
             { label: 'Próximos 7 dias', value: 'next7' },
             { label: 'Próximos 30 dias', value: 'next30' },
             { label: 'Próximos 90 dias', value: 'next90' },
-            { label: 'Todos', value: 'all' },
+            { label: 'Últimos 30 dias', value: 'last30' },
           ] as { label: string; value: DateRange }[]).map((item) => (
             <Chip
               key={item.value}
@@ -506,20 +542,23 @@ export default function CoordinationScreen() {
           </View>
           <View style={styles.kpiCard}>
             <Text style={styles.kpiValue}>{summary.declined}</Text>
-            <Text style={styles.kpiLabel}>Recusados</Text>
+            <Text style={styles.kpiLabel}>Recusas</Text>
           </View>
         </View>
 
-        <View style={styles.kpiRowSingle}>
-          <View style={[styles.kpiCardAccent, { borderLeftColor: colors.success }]}>
-            <Text style={styles.kpiValue}>{summary.checkedIn}</Text>
-            <Text style={styles.kpiLabel}>Presenças</Text>
+        {/* Presença só aparece quando o período tem escala de hoje ou passada */}
+        {summary.startedTotal > 0 ? (
+          <View style={styles.kpiRowSingle}>
+            <View style={[styles.kpiCardAccent, { borderLeftColor: colors.success }]}>
+              <Text style={styles.kpiValue}>{summary.checkedIn}</Text>
+              <Text style={styles.kpiLabel}>Presenças</Text>
+            </View>
+            <View style={[styles.kpiCardAccent, { borderLeftColor: colors.highlight }]}>
+              <Text style={styles.kpiValue}>{attendanceRate}%</Text>
+              <Text style={styles.kpiLabel}>Taxa de presença</Text>
+            </View>
           </View>
-          <View style={[styles.kpiCardAccent, { borderLeftColor: colors.highlight }]}>
-            <Text style={styles.kpiValue}>{attendanceRate}%</Text>
-            <Text style={styles.kpiLabel}>Taxa de presença</Text>
-          </View>
-        </View>
+        ) : null}
 
         {/* Agenda fixa sem escala */}
         {view === 'list' && visibleFixedPending.length > 0 && (
@@ -535,13 +574,13 @@ export default function CoordinationScreen() {
               <TouchableOpacity
                 style={[
                   styles.fixedPendingButton,
-                  creatingFixedKey === '__all__' && styles.fixedPendingButtonDisabled,
+                  creatingFixedKey !== null && styles.fixedPendingButtonDisabled,
                 ]}
-                disabled={creatingFixedKey === '__all__'}
+                disabled={creatingFixedKey !== null}
                 onPress={handleGenerateAllFixed}
                 accessibilityRole="button"
                 accessibilityLabel="Gerar todas as escalas pendentes"
-                accessibilityState={{ busy: creatingFixedKey === '__all__' }}
+                accessibilityState={{ disabled: creatingFixedKey !== null, busy: creatingFixedKey === '__all__' }}
               >
                 <Text style={styles.fixedPendingButtonText}>
                   {creatingFixedKey === '__all__' ? 'Gerando...' : '⚡ Gerar todas'}
@@ -551,7 +590,7 @@ export default function CoordinationScreen() {
             <Text style={styles.fixedPendingHint}>
               Horários fixos dos próximos 30 dias que ainda não receberam escala.
             </Text>
-            {visibleFixedPending.slice(0, 6).map((item) => {
+            {(showAllFixed ? visibleFixedPending : visibleFixedPending.slice(0, FIXED_PENDING_PREVIEW)).map((item) => {
               const key = `${item.massScheduleId}-${item.date}`;
               const label = FIXED_TYPE_LABELS[item.type] ?? item.type;
               return (
@@ -568,25 +607,32 @@ export default function CoordinationScreen() {
                   <TouchableOpacity
                     style={[
                       styles.fixedPendingButton,
-                      creatingFixedKey === key && styles.fixedPendingButtonDisabled,
+                      creatingFixedKey !== null && styles.fixedPendingButtonDisabled,
                     ]}
-                    disabled={creatingFixedKey === key}
+                    disabled={creatingFixedKey !== null}
                     onPress={() => handleCreateFixedSchedule(item)}
                     accessibilityRole="button"
                     accessibilityLabel={`Criar escala de ${label}, ${fixedDateLabel(item.date)} às ${item.time}`}
-                    accessibilityState={{ busy: creatingFixedKey === key }}
+                    accessibilityState={{ disabled: creatingFixedKey !== null, busy: creatingFixedKey === key }}
                   >
                     <Text style={styles.fixedPendingButtonText}>
-                      {creatingFixedKey === key ? '...' : 'Criar escala'}
+                      {creatingFixedKey === key ? 'Criando…' : 'Criar escala'}
                     </Text>
                   </TouchableOpacity>
                 </View>
               );
             })}
-            {visibleFixedPending.length > 6 && (
-              <Text style={styles.fixedPendingMore}>
-                + {visibleFixedPending.length - 6} pendência(s) além das listadas
-              </Text>
+            {visibleFixedPending.length > FIXED_PENDING_PREVIEW && (
+              <TouchableOpacity
+                style={styles.expandButton}
+                onPress={() => setShowAllFixed((prev) => !prev)}
+                accessibilityRole="button"
+                accessibilityState={{ expanded: showAllFixed }}
+              >
+                <Text style={styles.expandButtonText}>
+                  {showAllFixed ? 'Ver menos' : `Ver todas (${visibleFixedPending.length})`}
+                </Text>
+              </TouchableOpacity>
             )}
           </View>
         )}
@@ -598,7 +644,7 @@ export default function CoordinationScreen() {
             { label: 'Todos', value: 'all' },
             { label: 'Pendentes', value: 'PENDING' },
             { label: 'Confirmados', value: 'CONFIRMED' },
-            { label: 'Recusados', value: 'DECLINED' },
+            { label: 'Recusas', value: 'DECLINED' },
             { label: 'Presenças', value: 'CHECKED_IN' },
           ] as { label: string; value: AssignmentFilter }[]).map((item) => (
             <Chip
@@ -895,12 +941,26 @@ export default function CoordinationScreen() {
                         </View>
                       )}
                     </View>
-                    <View style={styles.rateBadge}>
-                      <Text style={styles.rateBadgeValue}>
-                        {Math.round(schedule.attendanceRate)}%
-                      </Text>
-                      <Text style={styles.rateBadgeLabel}>presença</Text>
-                    </View>
+                    {/* Escala que ainda não começou: confirmações no lugar da presença (sempre 0%) */}
+                    {hasStarted(schedule, nowMinute) ? (
+                      <View style={styles.rateBadge}>
+                        <Text style={styles.rateBadgeValue}>
+                          {Math.round(schedule.attendanceRate)}%
+                        </Text>
+                        <Text style={styles.rateBadgeLabel}>presença</Text>
+                      </View>
+                    ) : schedule.counts.total > 0 ? (
+                      <View
+                        style={styles.rateBadge}
+                        accessible
+                        accessibilityLabel={`${schedule.counts.confirmed} de ${schedule.counts.total} confirmados`}
+                      >
+                        <Text style={styles.rateBadgeValue}>
+                          {schedule.counts.confirmed} de {schedule.counts.total}
+                        </Text>
+                        <Text style={styles.rateBadgeLabel}>confirmados</Text>
+                      </View>
+                    ) : null}
                   </View>
 
                   {/* Mini KPIs por escala */}
@@ -915,7 +975,7 @@ export default function CoordinationScreen() {
                     </View>
                     <View style={styles.scheduleKpiItem}>
                       <Text style={styles.scheduleKpiValue}>{schedule.counts.declined}</Text>
-                      <Text style={styles.scheduleKpiLabel}>Recusados</Text>
+                      <Text style={styles.scheduleKpiLabel}>Recusas</Text>
                     </View>
                     <View style={styles.scheduleKpiItem}>
                       <Text style={styles.scheduleKpiValue}>{schedule.counts.checkedIn}</Text>
@@ -1111,7 +1171,6 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     fixedPendingButtonDisabled: { opacity: 0.5 },
     fixedPendingButtonText: { color: colors.onPrimary, fontSize: 12, fontWeight: '700' },
-    fixedPendingMore: { fontSize: 12, color: colors.textSecondary, paddingTop: 8 },
     noticeSpacing: { marginHorizontal: 18, marginBottom: 10 },
     kpiGrid: {
       flexDirection: 'row',
@@ -1176,7 +1235,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       justifyContent: 'center',
     },
     rateBadgeValue: { fontSize: 17, fontWeight: '700', color: colors.highlight },
-    rateBadgeLabel: { fontSize: 10, color: colors.highlight, textTransform: 'uppercase' },
+    rateBadgeLabel: { fontSize: FONT_SIZE.badge, color: colors.highlight, textTransform: 'uppercase' },
     scheduleKpiRow: {
       flexDirection: 'row',
       gap: 8,

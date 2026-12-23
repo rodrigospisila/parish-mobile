@@ -7,6 +7,7 @@
  * o acesso é sempre literal (`process.env.EXPO_PUBLIC_...`).
  */
 import { Alert, Linking } from 'react-native';
+import type { ChoiceOption } from '../components/ui';
 import { getSupportContact } from '../services/appConfigService';
 
 const DEFAULT_WEB_URL = 'https://parish-web-three.vercel.app';
@@ -63,22 +64,46 @@ export type ParishContact = { phone?: string | null; email?: string | null };
 /** Há como falar com a secretaria (telefone ou e-mail da paróquia)? */
 export const hasParishContact = (contact?: ParishContact | null): boolean => !!(contact?.phone || contact?.email);
 
+/** Celular brasileiro (DDD + 9 + 8 números), sem o 55: telefone fixo não tem WhatsApp */
+const mobileDigits = (phone: string): string | null => {
+  const digits = phone.replace(/\D/g, '');
+  const local = digits.length > 11 && digits.startsWith('55') ? digits.slice(2) : digits;
+  return local.length === 11 && local[2] === '9' ? local : null;
+};
+
+/** Abre o app de contato; se não houver (ex.: sem app de e-mail), mostra o dado para anotar */
+const openContactUrl = (url: string, fallback: string) => () =>
+  void Linking.openURL(url).catch(() => Alert.alert('Falar com a secretaria', fallback));
+
 /**
- * "Falar com a secretaria": WhatsApp e ligação quando há telefone; senão e-mail.
- * No máximo 3 botões (o Android não mostra mais que isso num Alert).
+ * Opções de "Falar com a secretaria" para o `ChoiceSheet`: WhatsApp só quando o
+ * telefone é celular, ligação quando há telefone e e-mail quando há e-mail.
  */
-export const openParishContact = (contact: ParishContact): void => {
-  const options: { text: string; style?: 'cancel'; onPress?: () => void }[] = [];
+export const parishContactOptions = (contact: ParishContact): ChoiceOption[] => {
+  const options: ChoiceOption[] = [];
   if (contact.phone) {
     const phone = contact.phone;
-    const digits = phone.replace(/\D/g, '');
-    const intl = digits.startsWith('55') ? digits : `55${digits}`;
-    options.push({ text: 'WhatsApp', onPress: () => void Linking.openURL(`https://wa.me/${intl}`).catch(() => undefined) });
-    options.push({ text: 'Ligar', onPress: () => void Linking.openURL(`tel:${phone}`).catch(() => undefined) });
-  } else if (contact.email) {
-    const email = contact.email;
-    options.push({ text: 'E-mail', onPress: () => void Linking.openURL(`mailto:${email}`).catch(() => undefined) });
+    const mobile = mobileDigits(phone);
+    if (mobile) {
+      options.push({
+        label: 'WhatsApp',
+        icon: 'whatsapp',
+        onPress: openContactUrl(`https://wa.me/55${mobile}`, `Não foi possível abrir o WhatsApp. O número da secretaria é ${phone}.`),
+      });
+    }
+    options.push({
+      label: 'Ligar',
+      icon: 'phone',
+      onPress: openContactUrl(`tel:${phone.replace(/[^\d+]/g, '')}`, `Ligue para a secretaria: ${phone}.`),
+    });
   }
-  options.push({ text: 'Fechar', style: 'cancel' });
-  Alert.alert('Falar com a secretaria', 'Como prefere entrar em contato?', options, { cancelable: true });
+  if (contact.email) {
+    const email = contact.email;
+    options.push({
+      label: 'E-mail',
+      icon: 'envelope',
+      onPress: openContactUrl(`mailto:${email}`, `Escreva para a secretaria: ${email}.`),
+    });
+  }
+  return options;
 };

@@ -1,4 +1,4 @@
-import { Alert } from 'react-native';
+import { Alert, Linking } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import * as ImagePicker from 'expo-image-picker';
@@ -407,6 +407,24 @@ export type UploadAsset = { uri: string; mimeType?: string | null; fileName?: st
 export type UploadSource = 'camera' | 'gallery' | 'file';
 
 /**
+ * Câmera ou fotos negadas: depois do primeiro "Não permitir" o sistema não
+ * pergunta de novo, então o aviso leva direto aos Ajustes do celular.
+ */
+const alertPermissionDenied = (source: 'camera' | 'gallery') => {
+  Alert.alert(
+    source === 'camera' ? 'Sem acesso à câmera' : 'Sem acesso às fotos',
+    source === 'camera'
+      ? 'Para fotografar o documento, libere a câmera para o Parish nos Ajustes do celular.'
+      : 'Para escolher o documento, libere o acesso às fotos para o Parish nos Ajustes do celular.',
+    [
+      { text: 'Agora não', style: 'cancel' },
+      { text: 'Abrir Ajustes', onPress: () => void Linking.openSettings() },
+    ],
+    { cancelable: true },
+  );
+};
+
+/**
  * Abre câmera, galeria ou seletor de arquivo e devolve o arquivo pronto para
  * enviar (null = cancelou ou foi recusado; o aviso já foi mostrado). A galeria
  * pede a versão "compatível": o iPhone entrega JPG em vez de HEIC, que o
@@ -430,12 +448,7 @@ export const pickUploadAsset = async (source: UploadSource, baseName: string): P
         ? await ImagePicker.requestCameraPermissionsAsync()
         : await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (!permission.granted) {
-      Alert.alert(
-        'Permissão',
-        source === 'camera'
-          ? 'Autorize o uso da câmera para fotografar o documento.'
-          : 'Autorize o acesso às fotos para escolher o documento.',
-      );
+      alertPermissionDenied(source);
       return null;
     }
     const result =
@@ -850,7 +863,24 @@ const attemptPdfDownload = async (url: string, target: string) => {
 };
 
 /**
- * Baixa um PDF autenticado da catequese e abre a folha de compartilhamento
+ * Mensagem em português que a API devolveu no lugar do PDF (o corpo do erro
+ * fica gravado no arquivo baixado). null = sem mensagem aproveitável.
+ */
+const pdfErrorMessage = async (uri: string, status: number): Promise<string | null> => {
+  if (status >= 500) return null;
+  try {
+    const body = JSON.parse(await FileSystem.readAsStringAsync(uri));
+    const message = Array.isArray(body?.message) ? body.message.join(', ') : body?.message;
+    return typeof message === 'string' && message.trim() ? message : null;
+  } catch {
+    return null;
+  } finally {
+    FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined);
+  }
+};
+
+/**
+ * Baixa um PDF autenticado (catequese e dízimo) e abre a folha de compartilhamento
  * (salvar em Arquivos, enviar no WhatsApp, imprimir).
  */
 export const downloadCatechesisPdf = async (path: string, filename: string): Promise<void> => {
@@ -859,16 +889,21 @@ export const downloadCatechesisPdf = async (path: string, filename: string): Pro
   let result = await attemptPdfDownload(`${base}${path}`, target);
   if (result.status === 401) {
     // downloadAsync não passa pelo interceptor do axios — força o refresh da
-    // sessão com uma chamada leve e tenta uma única vez com o token novo
+    // sessão com uma chamada leve e sempre liberada (fora do plano) e tenta
+    // uma única vez com o token novo
     try {
-      await api.get('/catechesis/my-family');
-    } catch {
-      throw new Error('Sessão expirada — faça login novamente.');
+      await api.get('/users/me');
+    } catch (error) {
+      if (axios.isAxiosError(error) && error.response?.status === 401) {
+        throw new Error('Sessão expirada — faça login novamente.');
+      }
+      throw new Error(getErrorMessage(error));
     }
     result = await attemptPdfDownload(`${base}${path}`, target);
   }
   if (result.status !== 200) {
-    throw new Error('Não foi possível gerar o documento — tente novamente.');
+    const message = await pdfErrorMessage(result.uri, result.status);
+    throw new Error(message ?? 'Não foi possível gerar o documento — tente novamente.');
   }
   if (!(await Sharing.isAvailableAsync())) {
     throw new Error('Compartilhamento indisponível neste dispositivo.');

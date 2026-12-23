@@ -132,6 +132,20 @@ const formatLeadTime = (minutesBefore: number): string => {
   return rest ? `${plural(hours, 'hora', 'horas')} e ${plural(rest, 'minuto', 'minutos')}` : plural(hours, 'hora', 'horas');
 };
 
+/**
+ * Evento de dia inteiro que começa à 00:00 (mesmo critério do Calendário e do
+ * backend: fim 00:00 de outro dia, ≥ 24 h, ou sem fim — menos a Missa do Galo,
+ * que tem hora). Começo em outra hora tem horário de verdade: aviso normal.
+ */
+const isAllDayEvent = (event: Event): boolean => {
+  const start = new Date(event.startDate);
+  if (start.getHours() !== 0 || start.getMinutes() !== 0) return false;
+  if (!event.endDate) return event.type !== 'MASS';
+  const end = new Date(event.endDate);
+  if (end.getTime() - start.getTime() >= 24 * 60 * 60 * 1000) return true;
+  return end.getHours() === 0 && end.getMinutes() === 0 && end.toDateString() !== start.toDateString();
+};
+
 const parseTime = (time: string) => {
   const [hourStr, minuteStr] = time.split(':');
   const hour = Number(hourStr);
@@ -309,7 +323,13 @@ export const scheduleEventNotification = async (
     }
 
     const eventDate = new Date(event.startDate);
-    const notificationDate = new Date(eventDate.getTime() - minutesBefore * 60 * 1000);
+    // Dia inteiro começa à 00:00: "em 1 hora" sairia às 23:00 da véspera.
+    // Avisa às 8:00 do dia (ou às 19:00 da véspera com antecedência de 1 dia ou mais)
+    const allDay = isAllDayEvent(event);
+    const dayBefore = allDay && minutesBefore >= 24 * 60;
+    const notificationDate = allDay
+      ? new Date(eventDate.getFullYear(), eventDate.getMonth(), eventDate.getDate() - (dayBefore ? 1 : 0), dayBefore ? 19 : 8, 0, 0, 0)
+      : new Date(eventDate.getTime() - minutesBefore * 60 * 1000);
 
     // Não agendar se a data já passou
     if (notificationDate <= new Date()) {
@@ -319,11 +339,17 @@ export const scheduleEventNotification = async (
     // Mapeia tipo de evento para texto amigável
     const eventTypeLabel = eventTypeLabels[event.type] || event.type;
     const timeLabel = formatLeadTime(minutesBefore);
+    const title = allDay
+      ? `${dayBefore ? 'Amanhã' : 'Hoje'}: ${event.title}`
+      : `📅 ${eventTypeLabel} em ${timeLabel}`;
+    const body = allDay
+      ? event.location || eventTypeLabel
+      : event.location ? `${event.title} · ${event.location}` : event.title;
 
     const notificationId = await Notifications.scheduleNotificationAsync({
       content: {
-        title: `📅 ${eventTypeLabel} em ${timeLabel}`,
-        body: event.location ? `${event.title} - ${event.location}` : event.title,
+        title,
+        body,
         data: { eventId: event.id, type: 'event_reminder' },
         sound: true,
       },

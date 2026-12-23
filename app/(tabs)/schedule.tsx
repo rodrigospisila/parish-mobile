@@ -14,13 +14,14 @@ import {
 // com edge-to-edge o topo ficava sob o relógio/bateria)
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
-import { useLocalSearchParams } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import { FontAwesome5 } from '@expo/vector-icons';
 import { useAuth } from '../../src/context/AuthContext';
 import { useEntitlements, usePlanLock } from '../../src/context/EntitlementsContext';
 import PlanLockedState from '../../src/components/PlanLockedState';
 import { coordinatedPastoralIdsOf } from '../../src/utils/pastoralCoordination';
 import { useColors } from '../../src/context/ThemeContext';
-import { UserRoster, ScheduleTeamMember, getUserUpcomingRosters, getUserRosterHistory, confirmRosterPresence, declineRosterPresence, respondGroupPresence, getScheduleTeam, RosterConfirmationStatus, declineRosterPresenceWithCouple } from '../../src/services/pastoralService';
+import { UserRoster, ScheduleTeamMember, getUserUpcomingRosters, getUserRosterHistory, confirmRosterPresence, declineRosterPresence, respondGroupPresence, getScheduleTeam, RosterConfirmationStatus, declineRosterPresenceWithCouple, type WriteOutcome } from '../../src/services/pastoralService';
 import {
   MySwaps,
   SwapRequest,
@@ -37,6 +38,7 @@ import {
   Button,
   CachedDataNotice,
   ErrorState,
+  FONT_SIZE,
   HIT_SLOP,
   MIN_TOUCH,
   Notice,
@@ -71,6 +73,7 @@ const swapWhenLabel = (schedule: NonNullable<NonNullable<SwapRequest['assignment
 export default function ScheduleScreen() {
   useTrackScreen('screen_schedule');
   const { user } = useAuth();
+  const router = useRouter();
   const colors = useColors();
   const eventTypeColor = useEventTypeColor();
   // Rota "minhas" (my-assignments): o servidor decide pela comunidade das
@@ -233,31 +236,36 @@ export default function ScheduleScreen() {
     scrollToFocus();
   }, [focusAssignmentId, userRosters, scrollToFocus]);
 
+  /**
+   * Recusa do servidor ao responder a escala: mostra a mensagem dele (ex.: a
+   * coordenação tirou a pessoa da escala) e recarrega a lista, que pode ter mudado.
+   */
+  const showRosterWriteError = (title: string, error: unknown) => {
+    Alert.alert(title, error instanceof Error ? error.message : 'Tente de novo em instantes.');
+    void loadUserRosters(false, true);
+  };
+
   const handleConfirmPresence = async (roster: UserRoster) => {
     setProcessingRosterId(roster.id);
     try {
       const outcome = await confirmRosterPresence(roster.id, roster.eventTitle, rosterStartsAt(roster));
-      if (outcome !== 'error') {
-        setUserRosters((prev) =>
-          prev.map((r) =>
-            r.id === roster.id
-              ? { ...r, confirmationStatus: 'confirmed' as RosterConfirmationStatus, confirmedAt: new Date().toISOString() }
-              : r
-          )
+      setUserRosters((prev) =>
+        prev.map((r) =>
+          r.id === roster.id
+            ? { ...r, confirmationStatus: 'confirmed' as RosterConfirmationStatus, confirmedAt: new Date().toISOString() }
+            : r
+        )
+      );
+      if (outcome === 'queued') {
+        Alert.alert(
+          'Sem conexão',
+          `Sua confirmação em "${roster.eventTitle}" foi salva no aparelho e será enviada quando você abrir o app com internet.`,
         );
-        if (outcome === 'queued') {
-          Alert.alert(
-            'Sem conexão',
-            `Sua confirmação em "${roster.eventTitle}" foi salva no aparelho e será enviada quando você abrir o app com internet.`,
-          );
-        } else {
-          Alert.alert('Presença confirmada', `Você confirmou presença em "${roster.eventTitle}".`);
-        }
       } else {
-        Alert.alert('Erro', 'Não foi possível confirmar sua presença. Tente novamente.');
+        Alert.alert('Presença confirmada', `Você confirmou presença em "${roster.eventTitle}".`);
       }
-    } catch {
-      Alert.alert('Erro', 'Ocorreu um erro ao confirmar presença.');
+    } catch (error) {
+      showRosterWriteError('Não foi possível confirmar', error);
     } finally {
       setProcessingRosterId(null);
     }
@@ -266,6 +274,7 @@ export default function ScheduleScreen() {
   /** 🎵 Líder do grupo: responde a escala em nome de toda a equipe. */
   const handleGroupRespond = (roster: UserRoster, action: 'confirm' | 'decline') => {
     if (!roster.pastoralGroupId) return;
+    const groupLabel = roster.pastoralGroupName ? ` "${roster.pastoralGroupName}"` : '';
     const doRespond = async () => {
       setProcessingRosterId(roster.id);
       try {
@@ -284,8 +293,10 @@ export default function ScheduleScreen() {
           ),
         );
         Alert.alert(
-          action === 'confirm' ? 'Grupo confirmado' : 'Grupo recusado',
-          `Resposta registrada para toda a equipe${roster.pastoralGroupName ? ` "${roster.pastoralGroupName}"` : ''}.`,
+          action === 'confirm' ? 'Grupo confirmado' : 'Resposta registrada',
+          action === 'confirm'
+            ? `Presença confirmada para toda a equipe${groupLabel}.`
+            : `Avisamos a coordenação que a equipe${groupLabel} não pode ir.`,
         );
       } catch (error) {
         Alert.alert('Erro', error instanceof Error ? error.message : 'Tente novamente.');
@@ -294,21 +305,22 @@ export default function ScheduleScreen() {
       }
     };
 
-    if (action === 'decline') {
-      Alert.alert(
-        'Recusar pelo grupo',
-        `Recusar esta escala em nome de toda a equipe${roster.pastoralGroupName ? ` "${roster.pastoralGroupName}"` : ''}?`,
-        [
-          { text: 'Cancelar', style: 'cancel' },
-          { text: 'Recusar grupo', style: 'destructive', onPress: () => void doRespond() },
-        ],
-      );
-    } else {
-      void doRespond();
-    }
+    // As duas respostas valem para a equipe inteira: pergunta antes, para não
+    // responder pelo grupo querendo responder só por si
+    Alert.alert(
+      action === 'confirm' ? 'Confirmar o grupo' : 'O grupo não pode ir',
+      action === 'confirm'
+        ? `Confirmar a presença de toda a equipe${groupLabel} em "${roster.eventTitle}"?`
+        : `Avisar que toda a equipe${groupLabel} não pode ir em "${roster.eventTitle}"?`,
+      [
+        { text: 'Voltar', style: 'cancel' },
+        action === 'confirm'
+          ? { text: 'Confirmar grupo', onPress: () => void doRespond() }
+          : { text: 'Grupo não pode ir', style: 'destructive', onPress: () => void doRespond() },
+      ],
+      { cancelable: true },
+    );
   };
-
-  type RosterWriteOutcome = 'ok' | 'queued' | 'error';
 
   const handleDeclinePresence = (roster: UserRoster) => {
     const wasConfirmed = roster.confirmationStatus === 'confirmed';
@@ -316,7 +328,7 @@ export default function ScheduleScreen() {
       setProcessingRosterId(roster.id);
       try {
         let coupleDeclined: string | null = null;
-        let outcome: RosterWriteOutcome;
+        let outcome: WriteOutcome;
         if (declineCouple) {
           const result = await declineRosterPresenceWithCouple(roster.id, roster.eventTitle, rosterStartsAt(roster));
           outcome = result.outcome;
@@ -324,55 +336,54 @@ export default function ScheduleScreen() {
         } else {
           outcome = await declineRosterPresence(roster.id, undefined, false, roster.eventTitle, rosterStartsAt(roster));
         }
-        if (outcome !== 'error') {
-          setUserRosters((prev) =>
-            prev.map((r) =>
-              r.id === roster.id ? { ...r, confirmationStatus: 'declined' as RosterConfirmationStatus } : r,
-            ),
+        setUserRosters((prev) =>
+          prev.map((r) =>
+            r.id === roster.id ? { ...r, confirmationStatus: 'declined' as RosterConfirmationStatus } : r,
+          ),
+        );
+        if (outcome === 'queued') {
+          Alert.alert(
+            'Sem conexão',
+            'Sua resposta foi salva no aparelho e será enviada quando você abrir o app com internet.',
           );
-          if (outcome === 'queued') {
-            Alert.alert(
-              'Sem conexão',
-              'Sua resposta foi salva no aparelho e será enviada quando você abrir o app com internet.',
-            );
-          } else if (declineCouple) {
-            // Só confirma o par quando o backend de fato recusou o cônjuge
-            Alert.alert(
-              'Recusa em casal',
-              coupleDeclined
-                ? `A escala foi recusada por você e por ${coupleDeclined}. O coordenador foi avisado.`
-                : `Só a sua presença foi recusada — ${roster.coupleWith} continua escalado(a).`,
-            );
-          }
-        } else {
-          Alert.alert('Erro', 'Não foi possível registrar sua resposta. Tente novamente.');
+        } else if (declineCouple) {
+          // Só confirma o par quando o backend de fato recusou o cônjuge
+          Alert.alert(
+            'Resposta do casal',
+            coupleDeclined
+              ? `Registramos que você e ${coupleDeclined} não podem ir. O coordenador foi avisado.`
+              : `Registramos só a sua resposta — ${roster.coupleWith} continua na escala.`,
+          );
         }
+      } catch (error) {
+        showRosterWriteError('Não foi possível registrar sua resposta', error);
       } finally {
         setProcessingRosterId(null);
       }
     };
-    const title = wasConfirmed ? 'Cancelar presença' : 'Recusar presença';
+    const title = wasConfirmed ? 'Cancelar presença' : 'Não posso ir';
     // Pastoral "casais servem juntos": oferece recusar o par completo
     if (roster.coupleWith) {
       Alert.alert(
         title,
-        `Vocês servem em casal nesta escala. Recusar só você ou também ${roster.coupleWith}?\n\nO coordenador da pastoral será notificado.`,
+        `Vocês servem em casal nesta escala. Só você não pode ir, ou ${roster.coupleWith} também não?\n\nO coordenador da pastoral será avisado.`,
         [
           { text: 'Voltar', style: 'cancel' },
           { text: 'Só eu', onPress: () => void doDecline(false) },
           { text: 'Nós dois', style: 'destructive', onPress: () => void doDecline(true) },
         ],
+        { cancelable: true },
       );
       return;
     }
     Alert.alert(
       title,
       wasConfirmed
-        ? `Tem certeza que deseja cancelar sua presença confirmada em "${roster.eventTitle}"?\n\nO coordenador da pastoral será notificado.`
-        : `Tem certeza que deseja recusar sua presença em "${roster.eventTitle}"?\n\nO coordenador da pastoral será notificado.`,
+        ? `Tem certeza que deseja cancelar sua presença confirmada em "${roster.eventTitle}"?\n\nO coordenador da pastoral será avisado.`
+        : `Avisar que você não pode ir em "${roster.eventTitle}"?\n\nO coordenador da pastoral será avisado.`,
       [
         { text: 'Voltar', style: 'cancel' },
-        { text: wasConfirmed ? 'Cancelar presença' : 'Recusar', style: 'destructive', onPress: () => void doDecline(false) },
+        { text: wasConfirmed ? 'Cancelar presença' : 'Não posso ir', style: 'destructive', onPress: () => void doDecline(false) },
       ],
     );
   };
@@ -428,6 +439,7 @@ export default function ScheduleScreen() {
             try {
               await cancelSwap(swapId);
               await loadUserRosters(false, true);
+              Alert.alert('Pedido cancelado', `A escala "${roster.eventTitle}" continua sendo sua.`);
             } catch (error: any) {
               Alert.alert('Erro', error?.message || 'Não foi possível cancelar o pedido.');
             } finally {
@@ -440,7 +452,51 @@ export default function ScheduleScreen() {
     );
   };
 
-  const handleSwapAction = async (swap: SwapRequest, action: 'accept' | 'reject' | 'cancel') => {
+  /**
+   * Toque em "Assumir escala", "Recusar"/"Encerrar pedido" ou "Cancelar pedido":
+   * pergunta antes (assumir troca a escala de dono na hora) e só então executa.
+   */
+  const handleSwapAction = (swap: SwapRequest, action: 'accept' | 'reject' | 'cancel') => {
+    const scheduleInfo = swap.assignment?.schedule;
+    const title = scheduleInfo?.title ?? 'esta escala';
+    const when = scheduleInfo?.date ? ` de ${swapWhenLabel(scheduleInfo)}` : '';
+    const role = swap.assignment?.role ? ` (${swap.assignment.role})` : '';
+    const prompt =
+      action === 'accept'
+        ? {
+            title: 'Assumir escala',
+            message: `Assumir a escala "${title}"${role}${when}?\n\nEla passa a ser sua e ${swap.requesterName ?? 'quem pediu a troca'} deixa a escala.`,
+            confirm: 'Assumir escala',
+          }
+        : action === 'reject'
+          ? swap.targetId
+            ? { title: 'Recusar convite', message: `Recusar o convite para assumir "${title}"${when}?`, confirm: 'Recusar' }
+            : {
+                title: 'Encerrar pedido',
+                message: `Encerrar o pedido de troca de "${title}"${when}? Ninguém mais poderá assumir por este pedido; a escala continua com quem pediu.`,
+                confirm: 'Encerrar pedido',
+              }
+          : {
+              title: 'Cancelar o pedido de troca?',
+              message: `A escala "${title}" continua sendo sua.`,
+              confirm: 'Cancelar pedido',
+            };
+    Alert.alert(
+      prompt.title,
+      prompt.message,
+      [
+        { text: 'Voltar', style: 'cancel' },
+        {
+          text: prompt.confirm,
+          style: action === 'accept' ? 'default' : 'destructive',
+          onPress: () => void runSwapAction(swap, action),
+        },
+      ],
+      { cancelable: true },
+    );
+  };
+
+  const runSwapAction = async (swap: SwapRequest, action: 'accept' | 'reject' | 'cancel') => {
     setProcessingSwapId(swap.id);
     try {
       if (action === 'accept') {
@@ -472,8 +528,13 @@ export default function ScheduleScreen() {
         Alert.alert('Troca aceita', 'A escala agora é sua — ela já aparece nas suas próximas participações.');
       } else if (action === 'reject') {
         await rejectSwap(swap.id);
+        Alert.alert(
+          swap.targetId ? 'Convite recusado' : 'Pedido encerrado',
+          swap.targetId ? 'A escala continua com quem pediu a troca.' : 'O pedido de troca foi encerrado.',
+        );
       } else {
         await cancelSwap(swap.id);
+        Alert.alert('Pedido cancelado', 'A escala continua sendo sua.');
       }
       loadSwaps();
       loadUserRosters(true);
@@ -499,7 +560,7 @@ export default function ScheduleScreen() {
   const getStatusText = (status: RosterConfirmationStatus) => {
     if (status === 'checked_in') return 'Presente';
     if (status === 'confirmed') return 'Confirmado';
-    if (status === 'declined') return 'Recusado';
+    if (status === 'declined') return 'Recusou';
     return 'Pendente';
   };
 
@@ -536,7 +597,7 @@ export default function ScheduleScreen() {
         <View style={styles.rosterContent}>
           {isFocused && canRespond && roster.confirmationStatus === 'pending' ? (
             <Text style={{ fontSize: 12, fontWeight: '700', color: colors.primary, marginBottom: 4 }}>
-              Responda aqui: confirme ou recuse sua presença
+              Responda aqui: confirme ou avise que não pode ir
             </Text>
           ) : null}
           <View style={styles.rosterHeader}>
@@ -614,38 +675,44 @@ export default function ScheduleScreen() {
                 onPress={() => handleDeclinePresence(roster)}
                 disabled={isProcessing}
                 accessibilityRole="button"
-                accessibilityLabel={`Recusar presença em ${roster.eventTitle}`}
+                accessibilityLabel={`Não posso ir em ${roster.eventTitle}`}
                 accessibilityState={{ disabled: isProcessing }}
               >
-                <Text style={styles.declineButtonText}>Recusar</Text>
+                <Text style={styles.declineButtonText}>Não posso ir</Text>
               </TouchableOpacity>
             </View>
           )}
 
+          {/* Líder: resposta pela equipe inteira, separada da resposta individual */}
           {canRespond &&
             roster.confirmationStatus === 'pending' &&
             roster.isGroupLeader &&
             roster.pastoralGroupId ? (
-            <View style={styles.actionButtons}>
-              <TouchableOpacity
-                style={[styles.actionButton, styles.groupRespondButton]}
-                onPress={() => handleGroupRespond(roster, 'confirm')}
-                disabled={isProcessing}
-                accessibilityRole="button"
-                accessibilityLabel="Confirmar grupo"
-              >
-                <Text style={styles.groupRespondButtonText}>🎵 Confirmar grupo</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.actionButton, styles.groupDeclineButton]}
-                onPress={() => handleGroupRespond(roster, 'decline')}
-                disabled={isProcessing}
-                accessibilityRole="button"
-                accessibilityLabel="Recusar pelo grupo"
-              >
-                <Text style={styles.groupDeclineButtonText}>Recusar grupo</Text>
-              </TouchableOpacity>
-            </View>
+            <>
+              <Text style={styles.groupRespondLabel} accessibilityRole="header">
+                Responder pelo grupo
+              </Text>
+              <View style={styles.actionButtons}>
+                <TouchableOpacity
+                  style={[styles.actionButton, styles.groupRespondButton]}
+                  onPress={() => handleGroupRespond(roster, 'confirm')}
+                  disabled={isProcessing}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Confirmar a presença de todo o grupo em ${roster.eventTitle}`}
+                >
+                  <Text style={styles.groupRespondButtonText}>Confirmar grupo</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.actionButton, styles.groupDeclineButton]}
+                  onPress={() => handleGroupRespond(roster, 'decline')}
+                  disabled={isProcessing}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Avisar que o grupo não pode ir em ${roster.eventTitle}`}
+                >
+                  <Text style={styles.groupDeclineButtonText}>Grupo não pode ir</Text>
+                </TouchableOpacity>
+              </View>
+            </>
           ) : null}
 
           {canRespond && roster.confirmationStatus === 'confirmed' && (
@@ -684,8 +751,27 @@ export default function ScheduleScreen() {
 
           {!isCancelled && roster.confirmationStatus === 'declined' && (
             <View style={styles.declinedMessage}>
-              <Text style={styles.declinedMessageText}>Presença recusada</Text>
+              <Text style={styles.declinedMessageText}>Você avisou que não pode ir</Text>
             </View>
+          )}
+
+          {/* Mudou de ideia: a API nova aceita confirmar depois de recusar (409 se a vaga já foi
+              preenchida) e avisa a coordenação; com a API antiga o botão fica escondido */}
+          {canRespond && roster.confirmationStatus === 'declined' && roster.canReconfirm && (
+            <TouchableOpacity
+              style={[styles.actionButton, styles.reconfirmButton]}
+              onPress={() => handleConfirmPresence(roster)}
+              disabled={isProcessing}
+              accessibilityRole="button"
+              accessibilityLabel={`Posso ir: confirmar presença em ${roster.eventTitle}`}
+              accessibilityState={{ disabled: isProcessing, busy: isProcessing }}
+            >
+              {isProcessing ? (
+                <ActivityIndicator size="small" color={colors.success} />
+              ) : (
+                <Text style={styles.reconfirmButtonText}>Posso ir — confirmar presença</Text>
+              )}
+            </TouchableOpacity>
           )}
 
           <TouchableOpacity
@@ -827,8 +913,18 @@ export default function ScheduleScreen() {
         }
       >
         <View style={styles.header}>
-          <Text style={styles.title}>Minha Escala</Text>
+          <Text style={styles.title} accessibilityRole="header">Minha Escala</Text>
           <Text style={styles.subtitle}>Suas próximas participações nas pastorais</Text>
+          {/* Viagem, plantão etc.: o coordenador deixa de escalar nesses dias */}
+          <TouchableOpacity
+            style={styles.availabilityLink}
+            onPress={() => router.push('/member-availability')}
+            accessibilityRole="button"
+            accessibilityHint="Abre Minha disponibilidade"
+          >
+            <FontAwesome5 name="calendar-times" size={14} color={colors.primary} />
+            <Text style={styles.availabilityLinkText}>Informar quando não posso servir</Text>
+          </TouchableOpacity>
         </View>
 
         {/* Próximas escalas */}
@@ -1067,6 +1163,14 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     title: { fontSize: 28, fontWeight: 'bold', color: colors.text },
     subtitle: { fontSize: 14, color: colors.textSecondary, marginTop: 4 },
+    availabilityLink: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      alignSelf: 'flex-start',
+      gap: 8,
+      minHeight: MIN_TOUCH,
+    },
+    availabilityLinkText: { fontSize: 14, color: colors.primary, fontWeight: '700' },
     section: { marginTop: 20, paddingHorizontal: 16 },
     loadingContainer: {
       flexDirection: 'row',
@@ -1135,6 +1239,13 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       fontWeight: '700',
       marginTop: 4,
     },
+    groupRespondLabel: {
+      fontSize: FONT_SIZE.caption,
+      fontWeight: '700',
+      color: colors.textSecondary,
+      marginTop: 12,
+      marginBottom: 6,
+    },
     groupRespondButton: {
       backgroundColor: colors.warningFill,
     },
@@ -1168,6 +1279,8 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       alignItems: 'center',
     },
     declinedMessageText: { color: colors.error, fontWeight: '500', fontSize: 13 },
+    reconfirmButton: { marginTop: 8, borderWidth: 1, borderColor: colors.success },
+    reconfirmButtonText: { color: colors.success, fontWeight: '600', fontSize: 14 },
     teamButton: {
       marginTop: 10,
       minHeight: MIN_TOUCH,

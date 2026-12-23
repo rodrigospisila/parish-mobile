@@ -225,6 +225,8 @@ export const STATUS_LABELS: Record<TitheIntentStatus, string> = {
 /** Erro já traduzido para o usuário, com o status HTTP (null sem resposta) — a tela usa para tratar 400 específicos */
 export interface TitheApiError extends Error {
   status: number | null;
+  /** `code` do corpo do erro (ex.: 'MEMBER_REQUIRED'), quando a API manda */
+  code?: string;
 }
 
 const wrap = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -233,9 +235,34 @@ const wrap = async <T>(fn: () => Promise<T>): Promise<T> => {
   } catch (error) {
     const wrapped = new Error(getErrorMessage(error)) as TitheApiError;
     wrapped.status = axios.isAxiosError(error) ? (error.response?.status ?? null) : null;
+    const code = axios.isAxiosError(error) ? (error.response?.data as { code?: unknown } | undefined)?.code : undefined;
+    if (typeof code === 'string') wrapped.code = code;
     throw wrapped;
   }
 };
+
+/**
+ * Conta sem cadastro de membro (400 MEMBER_REQUIRED): só a secretaria resolve.
+ * A API antiga não manda o `code` — aí vale a mensagem.
+ */
+export const isMemberRequiredError = (error: unknown): boolean => {
+  const err = error as Partial<TitheApiError> | null | undefined;
+  return err?.code === 'MEMBER_REQUIRED' || (err?.status === 400 && /não tem cadastro de membro/i.test(err?.message ?? ''));
+};
+
+/** Meio da contribuição registrada: o servidor grava 'PIX' em código e os demais como rótulo ("Dinheiro", "Cartão") ou código */
+const CONTRIBUTION_METHOD_LABELS: Record<string, string> = {
+  PIX: 'Pix',
+  CARD: 'Cartão',
+  BOLETO: 'Boleto',
+  CASH: 'Dinheiro',
+  ENVELOPE: 'Envelope',
+  POS: 'Maquininha',
+  TRANSFER: 'Transferência',
+  CHECK: 'Cheque',
+};
+export const contributionMethodLabel = (method?: string | null): string =>
+  method ? (CONTRIBUTION_METHOD_LABELS[method.toUpperCase()] ?? method) : 'Pix';
 
 export const getMyTithe = (): Promise<MyTithe> => wrap(async () => (await api.get('/tithe/my')).data);
 

@@ -11,6 +11,7 @@ import {
 import { FontAwesome5 } from '@expo/vector-icons';
 import type { ThemeColors } from '../../constants/Colors';
 import { useFontScale } from '../../hooks/useFontScale';
+import { FONT_SIZE } from '../ui';
 import {
   FULL_TIME_RANGE,
   TIME_STEPS,
@@ -334,7 +335,7 @@ function createStyles(colors: ThemeColors) {
     },
     panelHead: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 4 },
     panelTitle: { fontSize: 17, fontWeight: '800', color: colors.text },
-    panelHint: { fontSize: 12.5, color: colors.textSecondary, marginTop: 2 },
+    panelHint: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 2 },
     doneBtn: {
       minHeight: 44,
       paddingHorizontal: 16,
@@ -385,7 +386,7 @@ function createStyles(colors: ThemeColors) {
     tickLabel: {
       position: 'absolute',
       textAlign: 'center',
-      fontSize: 11,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '600',
       color: colors.textTertiary,
     },

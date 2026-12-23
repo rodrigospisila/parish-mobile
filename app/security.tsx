@@ -15,6 +15,7 @@ import {
   KeyboardAvoidingView,
   Platform,
   Switch,
+  Linking,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Stack, useRouter } from 'expo-router';
@@ -32,7 +33,20 @@ import { formatDateBR, formatDateTimeBR } from '../src/utils/dateUtils';
 import { biometricService, BiometricSupport } from '../src/services/biometricService';
 import { authService } from '../src/services/authService';
 import { authErrorMessage } from '../src/components/auth';
-import { switchColors } from '../src/components/ui';
+import { FONT_SIZE, switchColors } from '../src/components/ui';
+import { useModalAnimation } from '../src/hooks/useReduceMotion';
+import { displayEmail } from '../src/utils/displayEmail';
+
+/**
+ * Login guardado para a biometria: o e-mail real ou, em conta criada só com
+ * celular (e-mail técnico), o celular — o e-mail técnico nunca aparece no campo.
+ */
+const biometricLoginOf = (email: string, phone?: string | null): string => {
+  const real = displayEmail(email);
+  if (real) return real;
+  const digits = String(phone ?? '').replace(/\D/g, '');
+  return digits.length >= 10 && digits.length <= 13 ? String(phone) : email;
+};
 
 /**
  * Segurança da conta (Dízimo D4.7): verificação em duas etapas (TOTP) e
@@ -44,6 +58,7 @@ export default function SecurityScreen() {
   const { refreshUser, signOut, signOutAllDevices, user } = useAuth();
   const insets = useSafeAreaInsets();
   const styles = createStyles(colors, insets.bottom);
+  const modalAnimation = useModalAnimation();
 
   // ---------- estado principal ----------
   const [status, setStatus] = useState<TwoFactorStatus | null>(null);
@@ -62,6 +77,7 @@ export default function SecurityScreen() {
   const [enablePassword, setEnablePassword] = useState('');
   const [enabling, setEnabling] = useState(false);
   const [secretCopied, setSecretCopied] = useState(false);
+  const [showQr, setShowQr] = useState(false);
 
   // ---------- códigos de recuperação ----------
   const [backupCodes, setBackupCodes] = useState<string[] | null>(null);
@@ -86,7 +102,7 @@ export default function SecurityScreen() {
       setStatus(statusResult.value);
       setStatusError(null);
     } else {
-      setStatusError(statusResult.reason?.message ?? 'Não foi possível carregar a situação do 2FA.');
+      setStatusError(statusResult.reason?.message ?? 'Não foi possível carregar a situação da verificação em duas etapas.');
     }
 
     if (devicesResult.status === 'fulfilled') {
@@ -150,7 +166,7 @@ export default function SecurityScreen() {
       return;
     }
     try {
-      await biometricService.enable(user.email, bioPassword, user.id);
+      await biometricService.enable(biometricLoginOf(user.email, user.phone), bioPassword, user.id);
       setBioEnabled(true);
       setBioModalVisible(false);
     } catch {
@@ -188,6 +204,7 @@ export default function SecurityScreen() {
     setEnableCode('');
     setEnablePassword('');
     setSecretCopied(false);
+    setShowQr(false);
     setSetupVisible(true);
     setSetupLoading(true);
     try {
@@ -208,7 +225,20 @@ export default function SecurityScreen() {
       setSecretCopied(true);
       setTimeout(() => setSecretCopied(false), 2500);
     } catch {
-      Alert.alert('Erro', 'Não foi possível copiar o segredo.');
+      Alert.alert('Erro', 'Não foi possível copiar a chave de configuração.');
+    }
+  };
+
+  /** Entrega a conta ao app autenticador deste celular (link otpauth://) */
+  const openAuthenticator = async () => {
+    if (!setup) return;
+    try {
+      await Linking.openURL(setup.otpauthUrl);
+    } catch {
+      Alert.alert(
+        'Nenhum app autenticador encontrado',
+        'Instale um app autenticador (como o Google Authenticator) pela loja de apps, ou copie a chave de configuração e cole no app que você já usa.',
+      );
     }
   };
 
@@ -381,6 +411,7 @@ export default function SecurityScreen() {
 
   const twoFactorEnabled = !!status?.enabled;
   const serverReady = status ? status.serverReady : true;
+  const backupCodesLeft = status?.backupCodesLeft ?? 0;
 
   const renderTwoFactorSection = () => (
     <View style={styles.section}>
@@ -412,8 +443,10 @@ export default function SecurityScreen() {
                 <Text style={styles.statusDescription}>
                   {twoFactorEnabled
                     ? `${status?.enabledAt ? `Desde ${formatDateBR(status.enabledAt)} · ` : ''}${
-                        status?.backupCodesLeft ?? 0
-                      } código(s) de recuperação restante(s)`
+                        backupCodesLeft === 1
+                          ? '1 código de recuperação restante'
+                          : `${backupCodesLeft} códigos de recuperação restantes`
+                      }`
                     : 'Ao entrar, além da senha, pedimos um código do app autenticador.'}
                 </Text>
               </View>
@@ -440,7 +473,7 @@ export default function SecurityScreen() {
               </View>
             )}
 
-            {twoFactorEnabled && (status?.backupCodesLeft ?? 0) <= 2 && (
+            {twoFactorEnabled && backupCodesLeft <= 2 && (
               <View style={[styles.notice, styles.noticeInfo]}>
                 <Ionicons name="information-circle-outline" size={18} color={colors.info} />
                 <Text style={styles.noticeText}>
@@ -506,7 +539,7 @@ export default function SecurityScreen() {
   const renderBiometricModal = () => (
     <Modal
       visible={bioModalVisible}
-      animationType="slide"
+      animationType={modalAnimation}
       transparent
       onRequestClose={() => !bioSaving && setBioModalVisible(false)}
     >
@@ -669,7 +702,7 @@ export default function SecurityScreen() {
   );
 
   const renderSetupModal = () => (
-    <Modal visible={setupVisible} animationType="slide" transparent onRequestClose={cancelSetup}>
+    <Modal visible={setupVisible} animationType={modalAnimation} transparent onRequestClose={cancelSetup}>
       <KeyboardAvoidingView
         style={styles.modalOverlay}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -690,29 +723,38 @@ export default function SecurityScreen() {
             {setupLoading || !setup ? (
               <View style={styles.centered}>
                 <ActivityIndicator size="large" color={colors.primary} />
-                <Text style={styles.loadingText}>Gerando o código QR...</Text>
+                <Text style={styles.loadingText}>Preparando a ativação…</Text>
               </View>
             ) : (
               <>
                 <Text style={styles.stepText}>
                   <Text style={styles.stepNumber}>1. </Text>
-                  Abra um app autenticador (Google Authenticator, Microsoft Authenticator, Authy…)
-                  e escaneie o código abaixo.
+                  Adicione a sua conta Parish num app autenticador (Google Authenticator, Microsoft
+                  Authenticator, Authy…) instalado neste celular.
                 </Text>
 
-                <View style={styles.qrWrapper}>
-                  <Image
-                    source={{ uri: setup.qrDataUrl }}
-                    style={styles.qrImage}
-                    resizeMode="contain"
-                    accessibilityLabel="Código QR para o app autenticador"
-                  />
-                </View>
+                {/* No celular o autenticador está no mesmo aparelho: abrir o link
+                    é o caminho principal; o QR fica para quem usa outro aparelho */}
+                <TouchableOpacity
+                  style={styles.primaryButton}
+                  onPress={openAuthenticator}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                >
+                  <Ionicons name="open-outline" size={18} color={colors.onPrimary} />
+                  <Text style={styles.primaryButtonText}>Abrir no app autenticador</Text>
+                </TouchableOpacity>
 
-                <Text style={styles.stepText}>
-                  Não consegue escanear? Digite este segredo no app:
+                <Text style={[styles.stepText, { marginTop: 16 }]}>
+                  Não abriu? Copie a chave de configuração e cole no app autenticador:
                 </Text>
-                <TouchableOpacity style={styles.secretBox} onPress={copySecret} activeOpacity={0.7}>
+                <TouchableOpacity
+                  style={styles.secretBox}
+                  onPress={copySecret}
+                  activeOpacity={0.7}
+                  accessibilityRole="button"
+                  accessibilityLabel="Copiar a chave de configuração"
+                >
                   <Text style={styles.secretText} selectable>
                     {setup.secret}
                   </Text>
@@ -726,9 +768,33 @@ export default function SecurityScreen() {
                   </View>
                 </TouchableOpacity>
 
+                <TouchableOpacity
+                  style={styles.qrToggle}
+                  onPress={() => setShowQr((value) => !value)}
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: showQr }}
+                >
+                  <Ionicons name="qr-code-outline" size={16} color={colors.primary} />
+                  <Text style={styles.copyText}>Estou configurando em outro aparelho</Text>
+                </TouchableOpacity>
+                {showQr && (
+                  <>
+                    <Text style={styles.stepText}>No outro aparelho, escaneie este código com o app autenticador:</Text>
+                    <View style={styles.qrWrapper}>
+                      <Image
+                        source={{ uri: setup.qrDataUrl }}
+                        style={styles.qrImage}
+                        resizeMode="contain"
+                        accessibilityLabel="Código QR para o app autenticador"
+                      />
+                    </View>
+                  </>
+                )}
+
                 <Text style={[styles.stepText, { marginTop: 18 }]}>
                   <Text style={styles.stepNumber}>2. </Text>
-                  Digite o código de 6 dígitos que o app mostra e a sua senha atual para confirmar.
+                  Volte para o Parish e digite o código de 6 dígitos que o app autenticador mostra e
+                  a sua senha atual para confirmar.
                 </Text>
                 <TextInput
                   style={styles.input}
@@ -780,7 +846,7 @@ export default function SecurityScreen() {
   const renderBackupCodesModal = () => (
     <Modal
       visible={backupCodes !== null}
-      animationType="slide"
+      animationType={modalAnimation}
       transparent
       onRequestClose={closeBackupCodes}
     >
@@ -839,7 +905,7 @@ export default function SecurityScreen() {
   const renderDisableModal = () => (
     <Modal
       visible={disableVisible}
-      animationType="slide"
+      animationType={modalAnimation}
       transparent
       onRequestClose={() => !disabling && setDisableVisible(false)}
     >
@@ -976,7 +1042,7 @@ const createStyles = (colors: ReturnType<typeof useColors>, bottomInset: number)
       color: colors.textSecondary,
       textTransform: 'uppercase',
     },
-    sectionHint: { fontSize: 13, color: colors.textTertiary, marginTop: 4, marginBottom: 2, lineHeight: 18 },
+    sectionHint: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 4, marginBottom: 2, lineHeight: 18 },
     card: { backgroundColor: colors.card, borderRadius: 12, overflow: 'hidden', marginTop: 8 },
     cardBody: { padding: 16 },
     cardActions: { paddingHorizontal: 16, paddingBottom: 16, paddingTop: 4 },
@@ -1048,14 +1114,14 @@ const createStyles = (colors: ReturnType<typeof useColors>, bottomInset: number)
     deviceRow: { flexDirection: 'row', alignItems: 'center', padding: 16 },
     deviceTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
     deviceLabel: { fontSize: 15, fontWeight: '600', color: colors.text, flexShrink: 1 },
-    deviceMeta: { fontSize: 12, color: colors.textTertiary, marginTop: 2 },
+    deviceMeta: { fontSize: FONT_SIZE.caption, color: colors.textSecondary, marginTop: 2 },
     currentBadge: {
       backgroundColor: colors.highlightLight,
       borderRadius: 999,
       paddingHorizontal: 8,
       paddingVertical: 2,
     },
-    currentBadgeText: { fontSize: 11, fontWeight: '700', color: colors.primary },
+    currentBadgeText: { fontSize: FONT_SIZE.badge, fontWeight: '700', color: colors.primary },
     forgetButton: { marginLeft: 8, paddingVertical: 6, paddingHorizontal: 8, minWidth: 64, alignItems: 'center' },
     forgetButtonText: { color: colors.error, fontSize: 14, fontWeight: '600' },
 
@@ -1108,6 +1174,14 @@ const createStyles = (colors: ReturnType<typeof useColors>, bottomInset: number)
       textAlign: 'center',
     },
     copyRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
+    qrToggle: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      minHeight: 44,
+      marginTop: 8,
+    },
     copyText: { color: colors.primary, fontSize: 13, fontWeight: '700' },
 
     label: { fontSize: 14, fontWeight: '600', color: colors.text, marginBottom: 8 },

@@ -73,14 +73,16 @@ export default function NotificationResponseRouter({ ready }: { ready: boolean }
     const item = pending.current;
     if (!item || !ready || !navigationState?.key) return;
     pending.current = null;
-    if (Date.now() - item.at > PENDING_TTL_MS) return;
 
+    // Marca como tratado ANTES de olhar a validade: o toque vencido (login
+    // demorou mais de 15 min) não pode voltar na próxima abertura do app
     AsyncStorage.setItem(LAST_HANDLED_KEY, item.key).catch(() => undefined);
     try {
       Notifications.clearLastNotificationResponse();
     } catch {
       // opcional
     }
+    if (Date.now() - item.at > PENDING_TTL_MS) return;
 
     const target = resolveNotificationRoute(item.data, {
       title: item.title,

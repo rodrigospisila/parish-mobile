@@ -6,10 +6,11 @@ import { dropQueuedWrites, enqueueWrite, isNetworkError } from '../utils/offline
 
 /**
  * Resultado de uma escrita que pode ser enfileirada offline (roadmap 4.7):
- * 'ok' = enviada; 'queued' = sem rede, entrou na fila de sincronização;
- * 'error' = rejeitada (erro do servidor ou inesperado).
+ * 'ok' = enviada; 'queued' = sem rede, entrou na fila de sincronização.
+ * Recusa do servidor lança Error com a mensagem dele em português (ex.:
+ * "Escala não encontrada" quando a coordenação tirou a pessoa da escala).
  */
-export type WriteOutcome = 'ok' | 'queued' | 'error';
+export type WriteOutcome = 'ok' | 'queued';
 
 // ============================================
 // INTERFACES
@@ -193,6 +194,11 @@ export interface UserRoster {
   scheduleStatus?: 'OPEN' | 'CLOSED' | 'COMPLETED' | 'CANCELLED' | null;
   /** Pedido de troca PENDENTE desta atribuição (a API antiga não manda) */
   pendingSwapId?: string | null;
+  /**
+   * A API confere a vaga e avisa a coordenação quando quem recusou volta atrás.
+   * A API antiga confirmava em silêncio, sem checar a vaga: lá o botão "Posso ir" não aparece.
+   */
+  canReconfirm?: boolean;
 }
 
 /** Próximas escalas + de onde vieram (cache offline depois de uma falha). */
@@ -385,8 +391,7 @@ export const confirmRosterPresence = async (
       });
       return 'queued';
     }
-    console.error('Erro ao confirmar presença:', error);
-    return 'error';
+    throw new Error(getErrorMessage(error));
   }
 };
 export const declineRosterPresence = async (
@@ -425,8 +430,7 @@ export const declineRosterPresence = async (
       });
       return 'queued';
     }
-    console.error('Erro ao recusar presença:', error);
-    return 'error';
+    throw new Error(getErrorMessage(error));
   }
 };
 /**
@@ -770,6 +774,9 @@ export const getUserUpcomingRosters = async (userId: string): Promise<UpcomingRo
       return [];
     }
 
+    // `hasMember` veio junto com a regra nova de desfazer a recusa (mesma versão da API)
+    const canReconfirm = typeof response.data.hasMember === 'boolean';
+
     return response.data.upcoming.map((assignment: any): UserRoster => {
       let confirmationStatus: RosterConfirmationStatus = 'pending';
       if (assignment.checkedIn) {
@@ -788,6 +795,7 @@ export const getUserUpcomingRosters = async (userId: string): Promise<UpcomingRo
         pastoralGroupName: assignment.pastoralGroup?.name ?? null,
         isGroupLeader: !!assignment.isGroupLeader,
         pendingSwapId: assignment.pendingSwapId ?? null,
+        canReconfirm,
       };
     });
   });
@@ -1035,7 +1043,6 @@ export const declineRosterPresenceWithCouple = async (
       });
       return { outcome: 'queued', coupleDeclined: null };
     }
-    console.error('Erro ao recusar presença em casal:', error);
-    return { outcome: 'error', coupleDeclined: null };
+    throw new Error(getErrorMessage(error));
   }
 };

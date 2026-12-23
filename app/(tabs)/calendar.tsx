@@ -26,7 +26,16 @@ import { usePlanLock } from '../../src/context/EntitlementsContext';
 import { isPlanRequiredError } from '../../src/utils/planErrors';
 import { horaDe } from '../../src/utils/aoVivo';
 import { cachedFetch } from '../../src/utils/offlineCache';
-import { parseISO, format, differenceInCalendarDays, addDays, isToday, isTomorrow, startOfDay } from 'date-fns';
+import {
+  parseISO,
+  format,
+  differenceInCalendarDays,
+  addDays,
+  isToday,
+  isTomorrow,
+  startOfDay,
+  endOfMonth,
+} from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { useAuth } from '../../src/context/AuthContext';
 import { useCommunity } from '../../src/context/CommunityContext';
@@ -34,11 +43,14 @@ import { useColors, useTheme } from '../../src/context/ThemeContext';
 import { useNotifications } from '../../src/context/NotificationContext';
 import { useEventTypeColor } from '../../src/hooks/useThemedStyles';
 import { textOn } from '../../src/constants/Colors';
+import { useModalAnimation } from '../../src/hooks/useReduceMotion';
 import {
+  EmptyState,
   ErrorState,
   IconButton,
+  LoadingState,
   Notice,
-  HIT_SLOP,
+  FONT_SIZE,
   MIN_TOUCH,
   describeCachedData,
   hitSlopFor,
@@ -124,6 +136,9 @@ type AgendaItem = {
 };
 
 const DAY_KEY = (date: Date) => format(date, 'yyyy-MM-dd');
+
+/** Janela da agenda fixa carregada ao abrir: −31 a +180 dias (cobre agenda + navegação) */
+const fixedWindow = (now: Date) => ({ from: addDays(now, -31), to: addDays(now, 180) });
 
 // Altura visível da alternância Agenda/Semana/Mês e dos chips; o hitSlop completa 44 pt
 const TOGGLE_HEIGHT = 36;
@@ -256,8 +271,18 @@ export default function CalendarScreen() {
   });
   // Falha (rede/servidor) só dos eventos: a agenda fixa continua na tela
   const [eventsError, setEventsError] = useState(false);
-
-
+  // Comunidade cuja lista já foi carregada (as próximas cargas são silenciosas)
+  const loadedForRef = React.useRef<string | null>(null);
+  // Agenda fixa de um mês fora da janela inicial, buscada quando a pessoa
+  // navega até ele no Mês/Semana (ex.: festa do padroeiro daqui a 8 meses)
+  const [monthFixed, setMonthFixed] = useState<{
+    communityId: string;
+    events: Event[];
+    loading: boolean;
+    error: unknown;
+  } | null>(null);
+  const [monthFixedAttempt, setMonthFixedAttempt] = useState(0);
+  const modalAnimation = useModalAnimation();
 
   // 1. Carregar Eventos
   const loadEvents = useCallback(
@@ -267,18 +292,17 @@ export default function CalendarScreen() {
         return;
       }
 
-      if (refresh) {
+      // Tela cheia de "Carregando" só na primeira carga da comunidade: voltar à
+      // aba ou trocar "Minhas pastorais" atualiza em silêncio, sem perder a
+      // rolagem nem o dia que a pessoa estava olhando
+      if (refresh || loadedForRef.current === communityId) {
         setIsRefreshing(true);
       } else {
         setIsLoading(true);
       }
 
       try {
-        // Janela da agenda fixa: −31 a +180 dias (cobre agenda + navegação)
-        const from = new Date();
-        from.setDate(from.getDate() - 31);
-        const to = new Date();
-        to.setDate(to.getDate() + 180);
+        const { from, to } = fixedWindow(new Date());
         // Eventos: janela mais larga (−90 a +400 dias, a mesma do servidor para o
         // fiel) — festa marcada com antecedência e evento longo já começado
         // continuam no calendário
@@ -322,6 +346,7 @@ export default function CalendarScreen() {
         console.error(error);
         setEventsError(true);
       } finally {
+        loadedForRef.current = communityId;
         setIsLoading(false);
         setIsRefreshing(false);
       }
@@ -354,6 +379,34 @@ export default function CalendarScreen() {
     loadFavorites();
   }, [communityId]);
 
+  // Mês olhado no Mês (ou o da semana do dia escolhido): fora da janela
+  // carregada, busca a agenda fixa dele — senão o dia aparecia sem Missa
+  const focusMonth = (viewMode === 'calendar' && !monthCollapsed ? visibleMonth : selectedDate).slice(0, 7);
+  useEffect(() => {
+    if (!communityId || viewMode === 'agenda') return;
+    const monthStart = parseISO(`${focusMonth}-01T00:00:00`);
+    const monthEnd = endOfMonth(monthStart);
+    const loaded = fixedWindow(new Date());
+    if (monthStart >= loaded.from && monthEnd <= loaded.to) {
+      setMonthFixed(null);
+      return;
+    }
+    let active = true;
+    setMonthFixed({ communityId, events: [], loading: true, error: null });
+    // Uma semana de folga nas pontas: a faixa da semana atravessa o mês
+    getFixedOccurrences(communityId, addDays(monthStart, -7), addDays(monthEnd, 7))
+      .then((events) => {
+        if (active) setMonthFixed({ communityId, events, loading: false, error: null });
+      })
+      .catch((error) => {
+        if (active) setMonthFixed({ communityId, events: [], loading: false, error });
+      });
+    return () => {
+      active = false;
+    };
+  }, [communityId, focusMonth, viewMode, monthFixedAttempt]);
+  const monthFixedFor = monthFixed?.communityId === communityId ? monthFixed : null;
+
   const normalizeText = (value: string) => {
     return value
       .normalize('NFD')
@@ -370,15 +423,21 @@ export default function CalendarScreen() {
 
   const filteredEvents = useMemo(() => {
     const query = normalizeText(searchQuery.trim());
-    const all = showFixed ? [...events, ...fixedEvents] : events;
+    const loadedIds = new Set(fixedEvents.map((event) => event.id));
+    // Mês distante só no Mês/Semana (a Agenda segue a lista contínua a partir de hoje)
+    const extraFixed =
+      viewMode !== 'agenda' && monthFixedFor ? monthFixedFor.events.filter((event) => !loadedIds.has(event.id)) : [];
+    const all = showFixed ? [...events, ...fixedEvents, ...extraFixed] : events;
 
     return all.filter((event) => {
-      // A agenda fixa aparece sempre sob "Todos" (não é um EventType filtrável)
-      if (selectedType !== 'ALL' && !event.isFixed && event.type !== selectedType) {
-        return false;
-      }
-      if (selectedType !== 'ALL' && event.isFixed) {
-        return false;
+      // A agenda fixa não é um EventType: sob "Missa" entram as Missas fixas
+      // (achar o horário da Missa é o uso mais comum do filtro); sob os
+      // demais tipos, só os eventos
+      if (selectedType !== 'ALL') {
+        const matches = event.isFixed
+          ? selectedType === 'MASS' && event.fixedType === 'MASS'
+          : event.type === selectedType;
+        if (!matches) return false;
       }
 
       if (!query) {
@@ -390,7 +449,16 @@ export default function CalendarScreen() {
       );
       return haystack.includes(query);
     });
-  }, [events, fixedEvents, showFixed, searchQuery, selectedType]);
+  }, [events, fixedEvents, monthFixedFor, viewMode, showFixed, searchQuery, selectedType]);
+
+  const filtersActive =
+    selectedType !== 'ALL' || searchQuery.trim() !== '' || onlyMyPastorals || !showFixed;
+  const clearFilters = () => {
+    setSelectedType('ALL');
+    setSearchQuery('');
+    setOnlyMyPastorals(false);
+    setShowFixed(true);
+  };
 
   // 1. Agenda: expande eventos de vários dias em todos os dias que ocupam,
   // inclui os que já começaram e ainda não terminaram, e mantém eventos
@@ -870,7 +938,7 @@ export default function CalendarScreen() {
     }
 
     if (member.status === 'DECLINED') {
-      return 'Declinado';
+      return 'Recusou';
     }
 
     return 'Pendente';
@@ -932,16 +1000,14 @@ export default function CalendarScreen() {
   if (isLoading) {
     return (
       <SafeAreaView style={styles.safeArea} edges={['top']}>
-        <View style={styles.centered}>
-          <ActivityIndicator size="large" color={colors.primary} />
-          <Text style={styles.loadingText}>Carregando Calendário...</Text>
-        </View>
+        <LoadingState label="Carregando calendário…" />
       </SafeAreaView>
     );
   }
 
   const retryLoad = () => {
     if (!isRefreshing) void loadEvents(true);
+    if (monthFixedFor?.error) setMonthFixedAttempt((n) => n + 1);
   };
 
   // Nada veio (sem rede e nada salvo deste aparelho): erro com "Tentar de novo"
@@ -967,7 +1033,11 @@ export default function CalendarScreen() {
           }
         : eventsError
           ? { tone: 'error', message: 'Não foi possível carregar os eventos.' }
-          : null;
+          : monthFixedFor?.error && viewMode !== 'agenda' && showFixed
+            ? { tone: 'error', message: 'Não foi possível carregar as Missas e os outros horários fixos deste mês.' }
+            : null;
+  // Agenda fixa do mês distante ainda chegando: não dizer "Nenhum evento"
+  const monthFixedLoading = !!monthFixedFor?.loading && viewMode !== 'agenda' && showFixed;
 
   /** Faixa com os 7 dias da semana do dia selecionado (modo Semana e modo Mês recolhido). */
   const renderWeekStrip = () => (
@@ -1043,7 +1113,7 @@ export default function CalendarScreen() {
 
             <Pressable
               style={styles.refreshButton}
-              onPress={() => loadEvents(true)}
+              onPress={retryLoad}
               disabled={isRefreshing}
               accessibilityLabel="Atualizar eventos"
               accessibilityRole="button"
@@ -1071,7 +1141,7 @@ export default function CalendarScreen() {
               <Pressable
                 style={styles.clearButton}
                 onPress={() => setSearchQuery('')}
-                hitSlop={HIT_SLOP}
+                hitSlop={hitSlopFor(18)}
                 accessibilityRole="button"
                 accessibilityLabel="Limpar busca"
               >
@@ -1246,6 +1316,8 @@ export default function CalendarScreen() {
                   buildDayRows(eventsForSelectedDate, selectedDate).map((row) => (
                     <React.Fragment key={row.key}>{renderAgendaItem({ item: row })}</React.Fragment>
                   ))
+                ) : monthFixedLoading ? (
+                  <Text style={styles.noEvents}>Carregando os horários deste mês…</Text>
                 ) : (
                   <Text style={styles.noEvents}>Nenhum evento agendado para esta data.</Text>
                 )}
@@ -1300,7 +1372,9 @@ export default function CalendarScreen() {
               ) : (
                 <View style={styles.timelineEmpty}>
                   <Ionicons name="time-outline" size={28} color={colors.textTertiary} />
-                  <Text style={styles.noEvents}>Sem eventos com horário neste dia.</Text>
+                  <Text style={styles.noEvents}>
+                    {monthFixedLoading ? 'Carregando os horários deste mês…' : 'Sem eventos com horário neste dia.'}
+                  </Text>
                 </View>
               )}
             </View>
@@ -1319,7 +1393,18 @@ export default function CalendarScreen() {
               refreshing={isRefreshing}
               onRefresh={() => loadEvents(true)}
               ListEmptyComponent={
-                <Text style={styles.noEvents}>Nenhum evento futuro encontrado.</Text>
+                filtersActive ? (
+                  <EmptyState
+                    compact
+                    icon="filter"
+                    title="Nenhum evento com esses filtros"
+                    message="Tente outro tipo ou limpe a busca."
+                    actionLabel="Limpar filtros"
+                    onAction={clearFilters}
+                  />
+                ) : (
+                  <Text style={styles.noEvents}>Nenhum evento futuro encontrado.</Text>
+                )
               }
             />
           </View>
@@ -1328,7 +1413,7 @@ export default function CalendarScreen() {
         {/* Modal de Detalhes do Evento */}
         <Modal
           visible={isModalVisible}
-          animationType="slide"
+          animationType={modalAnimation}
           transparent={true}
           onRequestClose={closeEventDetails}
         >
@@ -1424,12 +1509,12 @@ export default function CalendarScreen() {
                     {/* Escalas de Serviço (não se aplica à agenda fixa) */}
                     {!selectedEvent.isFixed && (
                     <View style={styles.serviceRosterSection}>
-                      <Text style={styles.serviceRosterSectionTitle} accessibilityRole="header">Escalas de Serviço</Text>
+                      <Text style={styles.serviceRosterSectionTitle} accessibilityRole="header">Escalas de serviço</Text>
 
                       {isLoadingRosters ? (
                         <View style={styles.rostersLoading}>
                           <ActivityIndicator size="small" color={colors.primary} />
-                          <Text style={styles.rostersLoadingText}>Carregando escalas...</Text>
+                          <Text style={styles.rostersLoadingText}>Carregando escalas…</Text>
                         </View>
                       ) : serviceRosters.length > 0 ? (
                         serviceRosters.map((roster) => (
@@ -1525,10 +1610,6 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       fontSize: 16,
       color: colors.textSecondary,
     },
-    loadingText: {
-      marginTop: 10,
-      color: colors.textSecondary,
-    },
     toolbar: {
       paddingHorizontal: 16,
       paddingTop: 12,
@@ -1570,7 +1651,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.highlight,
     },
     viewToggleText: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '600',
       color: colors.textSecondary,
     },
@@ -1619,7 +1700,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       borderColor: colors.primary,
     },
     typeChipText: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '600',
       color: colors.textSecondary,
     },
@@ -1665,7 +1746,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       flex: 1,
     },
     sectionHeaderRelative: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.badge,
       fontWeight: '800',
       color: colors.highlight,
       backgroundColor: colors.highlightLight,
@@ -1681,7 +1762,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       color: colors.text,
     },
     sectionHeaderCount: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.caption,
       color: colors.textTertiary,
       fontWeight: '600',
     },
@@ -1731,7 +1812,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       textAlign: 'center',
     },
     eventTimeSub: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.caption,
       fontWeight: '600',
       color: colors.highlight,
       textAlign: 'center',
@@ -1763,7 +1844,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.highlightLight,
     },
     rangeChipText: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.caption,
       fontWeight: '600',
       color: colors.highlight,
     },
@@ -1782,7 +1863,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       backgroundColor: colors.success + '1F',
     },
     liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: colors.success },
-    liveBadgeText: { fontSize: 12.5, fontWeight: '800', color: colors.success },
+    liveBadgeText: { fontSize: FONT_SIZE.caption, fontWeight: '800', color: colors.success },
     // Aviso discreto: eventos fora do plano da comunidade (ou sem conexão)
     planNotice: {
       flexDirection: 'row',
@@ -1885,8 +1966,9 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     weekDaySelected: {
       backgroundColor: colors.highlight,
     },
+    // Dia da semana: o mínimo do app (7 colunas + setas cabem em 360 pt)
     weekDayName: {
-      fontSize: 10,
+      fontSize: FONT_SIZE.badge,
       color: colors.textTertiary,
       textTransform: 'uppercase',
       fontWeight: '600',
@@ -1989,7 +2071,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     modalTypeText: {
       fontWeight: '600',
-      fontSize: 12,
+      fontSize: FONT_SIZE.badge,
     },
     modalOffText: {
       fontSize: 15,
@@ -2072,7 +2154,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       marginBottom: 10,
     },
     rosterSummaryText: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.caption,
       color: colors.textSecondary,
       fontWeight: '500',
     },
@@ -2082,7 +2164,7 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       paddingTop: 10,
     },
     rosterMembersLabel: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.caption,
       fontWeight: '600',
       color: colors.textTertiary,
       marginBottom: 8,
@@ -2116,11 +2198,11 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       fontWeight: '500',
     },
     memberRole: {
-      fontSize: 12,
+      fontSize: FONT_SIZE.caption,
       color: colors.textTertiary,
     },
     memberStatus: {
-      fontSize: 11,
+      fontSize: FONT_SIZE.caption,
       marginTop: 2,
       fontWeight: '600',
     },

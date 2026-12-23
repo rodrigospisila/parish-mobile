@@ -1,6 +1,6 @@
 import { useFocusEffect } from '@react-navigation/native';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { View, Text, StyleSheet, ActivityIndicator, Alert, TouchableOpacity, FlatList, RefreshControl } from 'react-native';
+import { View, Text, StyleSheet, Alert, TouchableOpacity, FlatList, RefreshControl } from 'react-native';
 // SafeAreaView da safe-area-context: o do react-native só vale no iOS (no Android
 // com edge-to-edge o topo ficava sob o relógio/bateria)
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -9,7 +9,16 @@ import { useCommunity } from '../../src/context/CommunityContext';
 import { useEntitlements, usePlanLock } from '../../src/context/EntitlementsContext';
 import PlanLockedState from '../../src/components/PlanLockedState';
 import { useColors } from '../../src/context/ThemeContext';
-import { Button, ErrorState, HIT_SLOP_SMALL, Notice, Sheet, describeLoadError } from '../../src/components/ui';
+import {
+  Button,
+  ErrorState,
+  FONT_SIZE,
+  HIT_SLOP_SMALL,
+  LoadingState,
+  Notice,
+  Sheet,
+  describeLoadError,
+} from '../../src/components/ui';
 import {
   Pastoral,
   Member,
@@ -32,9 +41,11 @@ export default function PastoralsScreen() {
   useEffect(() => {
     void loadJoinInfo();
   }, [loadJoinInfo]);
+  const joinRequestOf = (pastoralId: string) =>
+    joinInfo.requests.find((r) => r.communityPastoralId === pastoralId);
   const joinStateOf = (pastoralId: string): 'member' | 'pending' | 'rejected' | 'none' => {
     if (joinInfo.memberOfPastoralIds.includes(pastoralId)) return 'member';
-    const request = joinInfo.requests.find((r) => r.communityPastoralId === pastoralId);
+    const request = joinRequestOf(pastoralId);
     if (request?.status === 'PENDING') return 'pending';
     if (request?.status === 'REJECTED') return 'rejected';
     return 'none';
@@ -143,6 +154,7 @@ export default function PastoralsScreen() {
 
   const renderPastoralCard = ({ item, index }: { item: Pastoral; index: number }) => {
     const state = joinStateOf(item.id);
+    const rejectionReason = state === 'rejected' ? joinRequestOf(item.id)?.rejectionReason?.trim() : undefined;
     return (
       // Card = View: o botão "quero participar" não pode ficar aninhado no
       // touchable do card (botão dentro de botão quebra na web e confunde o toque)
@@ -182,18 +194,29 @@ export default function PastoralsScreen() {
         ) : state === 'pending' ? (
           <Text style={styles.joinState}>Pedido enviado — aguardando a coordenação</Text>
         ) : (
-          <TouchableOpacity
-            style={styles.joinBtn}
-            disabled={joiningId === item.id}
-            onPress={() => handleJoin(item)}
-            hitSlop={HIT_SLOP_SMALL}
-            accessibilityRole="button"
-            accessibilityLabel={`${state === 'rejected' ? 'Pedir novamente para participar' : 'Quero participar'} da pastoral ${item.name}`}
-          >
-            <Text style={styles.joinBtnText}>
-              {joiningId === item.id ? 'Enviando...' : state === 'rejected' ? 'Pedir novamente' : 'Quero participar'}
-            </Text>
-          </TouchableOpacity>
+          <>
+            {/* Recusa da coordenação: diz que não foi aprovado e o motivo, antes de pedir de novo */}
+            {state === 'rejected' ? (
+              <View style={styles.rejectedBox}>
+                <Text style={styles.rejectedTitle}>Pedido não aprovado</Text>
+                {rejectionReason ? (
+                  <Text style={styles.rejectedReason}>Motivo: {rejectionReason}</Text>
+                ) : null}
+              </View>
+            ) : null}
+            <TouchableOpacity
+              style={styles.joinBtn}
+              disabled={joiningId === item.id}
+              onPress={() => handleJoin(item)}
+              hitSlop={HIT_SLOP_SMALL}
+              accessibilityRole="button"
+              accessibilityLabel={`${state === 'rejected' ? 'Pedir novamente para participar' : 'Quero participar'} da pastoral ${item.name}`}
+            >
+              <Text style={styles.joinBtnText}>
+                {joiningId === item.id ? 'Enviando...' : state === 'rejected' ? 'Pedir novamente' : 'Quero participar'}
+              </Text>
+            </TouchableOpacity>
+          </>
         )}
       </View>
     );
@@ -245,10 +268,7 @@ export default function PastoralsScreen() {
   if (isLoading) {
     return (
       <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
-        <View style={styles.centered}>
-          <ActivityIndicator size="large" color={colors.primary} />
-          <Text style={styles.loadingText}>Carregando Pastorais...</Text>
-        </View>
+        <LoadingState label="Carregando pastorais…" />
       </SafeAreaView>
     );
   }
@@ -363,10 +383,6 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
       textAlign: 'center',
       paddingHorizontal: 20,
     },
-    loadingText: {
-      marginTop: 10,
-      color: colors.textSecondary,
-    },
     header: {
       padding: 20,
       paddingBottom: 10,
@@ -436,6 +452,16 @@ const createStyles = (colors: ReturnType<typeof useColors>) =>
     },
     pastoralCardTop: { flexDirection: 'row', alignItems: 'center' },
     joinState: { marginTop: 8, marginLeft: 62, fontSize: 12, fontWeight: '600', color: colors.textSecondary },
+    rejectedBox: {
+      marginTop: 8,
+      marginLeft: 62,
+      padding: 10,
+      borderRadius: 8,
+      backgroundColor: colors.warning + '1F',
+      gap: 2,
+    },
+    rejectedTitle: { fontSize: FONT_SIZE.small, fontWeight: '700', color: colors.warning },
+    rejectedReason: { fontSize: FONT_SIZE.caption, color: colors.text },
     joinBtn: {
       alignSelf: 'flex-start',
       marginTop: 8,

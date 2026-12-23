@@ -46,7 +46,7 @@ import ChurchMap, {
 } from '../src/components/map/ChurchMap';
 import CommunityCard from '../src/components/map/CommunityCard';
 import ChurchListPanel, { ListItem } from '../src/components/map/ChurchListPanel';
-import MapFilters, { DayFilter } from '../src/components/map/MapFilters';
+import MapFilters, { DayFilter, TYPE_OPTIONS } from '../src/components/map/MapFilters';
 import TimeFilter from '../src/components/map/TimeFilter';
 import {
   FULL_TIME_RANGE,
@@ -62,7 +62,7 @@ import {
 } from '../src/components/map/format';
 import { openDirectionsTo } from '../src/components/map/directions';
 import { useTrackScreen } from '../src/services/analytics';
-import { describeLoadError } from '../src/components/ui';
+import { FONT_SIZE, describeLoadError } from '../src/components/ui';
 
 /**
  * Mapa das igrejas ("Missas por perto").
@@ -97,6 +97,16 @@ interface Loaded {
 }
 
 const DAYS = 7;
+/** GPS que não responde (dentro de prédio, sinal fraco): desiste e orienta a buscar a cidade */
+const GPS_TIMEOUT_MS = 12_000;
+const LOCATION_HINT = 'Não foi possível achar sua localização — busque sua cidade acima';
+/** Nome dos tipos no plural, para "Sem missas nos próximos 7 dias" */
+const TYPE_PLURAL: Record<string, string> = {
+  MASS: 'missas',
+  WORD_CELEBRATION: 'celebrações da Palavra',
+  CONFESSION: 'confissões',
+  ADORATION: 'adorações',
+};
 const AREA_LIMIT = 300;
 const USER_ZOOM = 13;
 const SEARCH_ZOOM = 14;
@@ -150,6 +160,22 @@ const covers = (l: Loaded | null, bbox: BBox, zoom: number, key: string) => {
 
 const fmtInt = (n: number) => n.toLocaleString('pt-BR');
 
+/** Posição atual com tempo limite: o GPS do sistema pode ficar sem responder indefinidamente. */
+const currentPositionWithin = (ms: number) =>
+  new Promise<Location.LocationObject>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timeout')), ms);
+    Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }).then(
+      (pos) => {
+        clearTimeout(timer);
+        resolve(pos);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+
 /** Busca sem acento/caixa. */
 const norm = (s: string) =>
   s
@@ -189,6 +215,8 @@ export default function NearbyMassesScreen() {
   const [view, setView] = useState<MapMoveEvent | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
   const [locating, setLocating] = useState(false);
+  // Abertura sem localização (negada, ou o GPS não respondeu): dica única no selo flutuante
+  const [locationHint, setLocationHint] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -367,10 +395,19 @@ export default function NearbyMassesScreen() {
   const locate = useCallback(
     async (initial: boolean): Promise<boolean> => {
       setLocating(true);
+      const placeUser = (pos: Location.LocationObject, frame: boolean) => {
+        const { latitude: lat, longitude: lng, accuracy } = pos.coords;
+        setUserPos({ lat, lng });
+        mapRef.current?.setUser(lat, lng, accuracy ?? null);
+        // Na abertura, se a pessoa já começou a mexer no mapa, não puxa de volta
+        if (frame && !(initial && userMoved.current)) mapRef.current?.flyTo(lat, lng, USER_ZOOM, 'gps');
+      };
       try {
         const perm = await Location.requestForegroundPermissionsAsync();
         if (perm.status !== 'granted') {
-          if (!initial) {
+          if (initial) {
+            setLocationHint(true);
+          } else {
             Alert.alert(
               'Localização desativada',
               'Para centralizar o mapa em você, permita o acesso à localização nas configurações do aparelho.',
@@ -382,19 +419,29 @@ export default function NearbyMassesScreen() {
           }
           return false;
         }
-        let pos = await Location.getLastKnownPositionAsync({ maxAge: 60_000, requiredAccuracy: 500 }).catch(
-          () => null,
-        );
-        if (!pos) pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-        const { latitude: lat, longitude: lng, accuracy } = pos.coords;
-        setUserPos({ lat, lng });
-        mapRef.current?.setUser(lat, lng, accuracy ?? null);
-        // Na abertura, se a pessoa já começou a mexer no mapa, não puxa de volta
-        if (initial && userMoved.current) return true;
-        mapRef.current?.flyTo(lat, lng, USER_ZOOM, 'gps');
+        // Na abertura, a última posição recente (até 10 min, precisão de 2 km) enquadra o
+        // mapa na hora e o GPS refina o ponto depois, sem reenquadrar. No botão "minha
+        // localização" só vale a de até 60 s / 500 m: senão espera o GPS e centraliza nele
+        const last = await Location.getLastKnownPositionAsync(
+          initial ? { maxAge: 600_000, requiredAccuracy: 2000 } : { maxAge: 60_000, requiredAccuracy: 500 },
+        ).catch(() => null);
+        if (last) {
+          placeUser(last, true);
+          setLocationHint(false);
+          const fresh = Date.now() - last.timestamp <= 60_000 && (last.coords.accuracy ?? Infinity) <= 500;
+          if (!fresh) {
+            currentPositionWithin(GPS_TIMEOUT_MS)
+              .then((pos) => placeUser(pos, false))
+              .catch(() => undefined);
+          }
+          return true;
+        }
+        placeUser(await currentPositionWithin(GPS_TIMEOUT_MS), true);
+        setLocationHint(false);
         return true;
       } catch {
-        if (!initial) Alert.alert('Localização', 'Não foi possível obter sua localização agora.');
+        if (initial) setLocationHint(true);
+        else Alert.alert('Localização', `${LOCATION_HINT}.`);
         return false;
       } finally {
         setLocating(false);
@@ -419,6 +466,7 @@ export default function NearbyMassesScreen() {
       if (ev.user) {
         userMoved.current = true;
         pendingSelect.current = null; // a pessoa foi para outro lugar
+        setLocationHint(false);
       }
       // Busca sozinha quando o mapa para (o pinçar gera vários moveend seguidos)
       if (moveTimer.current) clearTimeout(moveTimer.current);
@@ -680,8 +728,30 @@ export default function NearbyMassesScreen() {
         onPress: () => setApprox(true),
       };
     }
+    if (locationHint) {
+      return {
+        icon: 'search',
+        text: LOCATION_HINT,
+        onPress: () => {
+          setLocationHint(false);
+          searchInputRef.current?.focus();
+        },
+      };
+    }
     return null;
   })();
+
+  // Igreja sem horário na janela buscada: diz QUAIS tipos faltam ("Sem missas…"),
+  // e não "sem horários" quando o filtro esconde confissões e celebrações
+  const filteredTypes = TYPE_OPTIONS.filter((t) => types.includes(t.key)).map((t) => TYPE_PLURAL[t.key]);
+  const noMassInDays =
+    filteredTypes.length === 0 || filteredTypes.length >= TYPE_OPTIONS.length
+      ? `Sem horários nos próximos ${DAYS} dias`
+      : `Sem ${
+          filteredTypes.length === 1
+            ? filteredTypes[0]
+            : `${filteredTypes.slice(0, -1).join(', ')} ou ${filteredTypes[filteredTypes.length - 1]}`
+        } nos próximos ${DAYS} dias`;
 
   const selectedDistance = selected ? distanceFor(selected, userPos) : null;
   // Cartão: horários da igreja pelos filtros atuais (parte do original do servidor,
@@ -693,7 +763,7 @@ export default function NearbyMassesScreen() {
   }, [selected, result, day, timeRange]);
   const cardNoMassText =
     day === 'all' && !timeActive
-      ? undefined
+      ? `${noMassInDays}.`
       : `Nenhuma celebração ${day === 'today' ? 'hoje' : day === 'sunday' ? 'no domingo' : 'nos próximos dias'}${
           timeActive ? ` ${timeRangeLong(timeRange).replace('Das', 'das')}` : ''
         }.`;
@@ -850,7 +920,7 @@ export default function NearbyMassesScreen() {
       {/* Mapa ou satélite */}
       {!panelOpen && hasSatellite && (
         <TouchableOpacity
-          style={[styles.locBtn, { bottom: bottomCover + 14 + 56 }]}
+          style={[styles.layerBtn, { bottom: bottomCover + 14 + 56 }]}
           onPress={toggleBaseMode}
           activeOpacity={0.85}
           accessibilityRole="button"
@@ -911,6 +981,7 @@ export default function NearbyMassesScreen() {
           subtitle={panelSubtitle}
           loading={loading}
           emptyText={emptyText}
+          noMassText={noMassInDays}
           onToggle={() => setPanelOpen((o) => !o)}
           onPressItem={(c) => selectCommunity(c, true)}
           onToggleFavorite={toggleFavorite}
@@ -980,8 +1051,8 @@ function createStyles(colors: ThemeColors) {
     ddRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 14, paddingVertical: 10 },
     ddIcon: { width: 18, textAlign: 'center' },
     ddTitle: { fontSize: 14.5, fontWeight: '800', color: colors.text },
-    ddSub: { fontSize: 12.5, color: colors.textSecondary },
-    ddHint: { fontSize: 12.5, color: colors.textTertiary, paddingHorizontal: 14, paddingVertical: 10 },
+    ddSub: { fontSize: FONT_SIZE.caption, color: colors.textSecondary },
+    ddHint: { fontSize: FONT_SIZE.caption, color: colors.textTertiary, paddingHorizontal: 14, paddingVertical: 10 },
     locBtn: {
       position: 'absolute',
       right: 14,
@@ -993,6 +1064,20 @@ function createStyles(colors: ThemeColors) {
       justifyContent: 'center',
       ...shadow,
     },
-    layerLabel: { fontSize: 8.5, fontWeight: '800', color: colors.primary, marginTop: 1 },
+    // Mapa/Satélite: o rótulo em letra legível alarga o botão (vira pílula)
+    layerBtn: {
+      position: 'absolute',
+      right: 14,
+      minWidth: 46,
+      minHeight: 46,
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+      borderRadius: 23,
+      backgroundColor: colors.surface,
+      alignItems: 'center',
+      justifyContent: 'center',
+      ...shadow,
+    },
+    layerLabel: { fontSize: FONT_SIZE.badge, fontWeight: '800', color: colors.primary, marginTop: 1 },
   });
 }
